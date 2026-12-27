@@ -1,0 +1,2311 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Aethelgard</title>
+  <style>
+    * {
+      margin: 0;
+      padding: 0;
+      box-sizing: border-box;
+    }
+    html, body {
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: #140f16;
+    }
+    canvas {
+      display: block;
+      width: 100vw;
+      height: 100vh;
+    }
+    #veil {
+      position: fixed;
+      inset: 0;
+      pointer-events: none;
+      opacity: 0;
+      background: radial-gradient(circle at 50% 45%, #fff5df 0%, #f1cc9a 52%, #c99e82 100%);
+      z-index: 2;
+    }
+  </style>
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+        "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
+      }
+    }
+  </script>
+</head>
+<body>
+  <div id="veil"></div>
+  <script type="module">
+    import * as THREE from 'three';
+    import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+    import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+    import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+    import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
+
+    // =========================================================================
+    // 1. DETERMINISTIC MATH & NOISE UTILITIES
+    // =========================================================================
+    const LOOP_DURATION = 50.0;
+    const TWO_PI = Math.PI * 2.0;
+
+    function mulberry32(seed) {
+      let a = seed >>> 0;
+      return function () {
+        a |= 0;
+        a = (a + 0x6d2b79f5) | 0;
+        let t = Math.imul(a ^ (a >>> 15), 1 | a);
+        t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+        return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+      };
+    }
+
+    function clamp(v, lo, hi) {
+      return v < lo ? lo : v > hi ? hi : v;
+    }
+
+    function smoothstep(e0, e1, x) {
+      const t = clamp((x - e0) / (e1 - e0), 0.0, 1.0);
+      return t * t * (3.0 - 2.0 * t);
+    }
+
+    function smootherstep(e0, e1, x) {
+      const t = clamp((x - e0) / (e1 - e0), 0.0, 1.0);
+      return t * t * t * (t * (t * 6.0 - 15.0) + 10.0);
+    }
+
+    function hash3(ix, iy, iz) {
+      let n = Math.imul(ix, 374761393) + Math.imul(iy, 668265263) + Math.imul(iz, 2147483647);
+      n = (n ^ (n >>> 13)) | 0;
+      n = Math.imul(n, 1274126177);
+      return ((n ^ (n >>> 16)) >>> 0) / 4294967295;
+    }
+
+    function noise3(x, y, z) {
+      const ix = Math.floor(x);
+      const iy = Math.floor(y);
+      const iz = Math.floor(z);
+      const fx = x - ix;
+      const fy = y - iy;
+      const fz = z - iz;
+      const ux = fx * fx * (3.0 - 2.0 * fx);
+      const uy = fy * fy * (3.0 - 2.0 * fy);
+      const uz = fz * fz * (3.0 - 2.0 * fz);
+
+      const n000 = hash3(ix, iy, iz);
+      const n100 = hash3(ix + 1, iy, iz);
+      const n010 = hash3(ix, iy + 1, iz);
+      const n110 = hash3(ix + 1, iy + 1, iz);
+      const n001 = hash3(ix, iy, iz + 1);
+      const n101 = hash3(ix + 1, iy, iz + 1);
+      const n011 = hash3(ix, iy + 1, iz + 1);
+      const n111 = hash3(ix + 1, iy + 1, iz + 1);
+
+      const nx00 = n000 + (n100 - n000) * ux;
+      const nx10 = n010 + (n110 - n010) * ux;
+      const nx01 = n001 + (n101 - n001) * ux;
+      const nx11 = n011 + (n111 - n011) * ux;
+      const nxy0 = nx00 + (nx10 - nx00) * uy;
+      const nxy1 = nx01 + (nx11 - nx01) * uy;
+      return nxy0 + (nxy1 - nxy0) * uz;
+    }
+
+    function fbm3(x, y, z, octaves = 4) {
+      let sum = 0.0;
+      let amp = 0.5;
+      let freq = 1.0;
+      for (let i = 0; i < octaves; i++) {
+        sum += amp * noise3(x * freq, y * freq, z * freq);
+        freq *= 2.03;
+        amp *= 0.5;
+      }
+      return sum;
+    }
+
+    function noise2(x, y) {
+      return noise3(x, y, 0.37);
+    }
+
+    function fbm2(x, y, octaves = 4) {
+      let sum = 0.0;
+      let amp = 0.5;
+      let freq = 1.0;
+      for (let i = 0; i < octaves; i++) {
+        sum += amp * noise2(x * freq, y * freq);
+        freq *= 2.07;
+        amp *= 0.5;
+      }
+      return sum;
+    }
+
+    // =========================================================================
+    // 2. PROCEDURAL PBR TEXTURES
+    // =========================================================================
+    function createStoneTextures() {
+      const size = 512;
+      const cCol = document.createElement('canvas');
+      const cBump = document.createElement('canvas');
+      const cRough = document.createElement('canvas');
+      cCol.width = cBump.width = cRough.width = size;
+      cCol.height = cBump.height = cRough.height = size;
+
+      const ctxC = cCol.getContext('2d');
+      const ctxB = cBump.getContext('2d');
+      const ctxR = cRough.getContext('2d');
+      const imgC = ctxC.createImageData(size, size);
+      const imgB = ctxB.createImageData(size, size);
+      const imgR = ctxR.createImageData(size, size);
+
+      for (let y = 0; y < size; y++) {
+        const v = y / size;
+        for (let x = 0; x < size; x++) {
+          const u = x / size;
+          const idx = (y * size + x) * 4;
+
+          const baseNoise = fbm2(u * 8.0, v * 8.0, 4);
+          const vein = Math.sin(u * 16.0 + baseNoise * 6.0) * 0.5 + 0.5;
+          const micro = fbm2(u * 28.0 + 4.1, v * 28.0 + 2.3, 3);
+          const streak = fbm2(u * 14.0, v * 3.0, 3);
+
+          // Ashlar block joints
+          const row = Math.floor(v * 6.0);
+          const rowFrac = (v * 6.0) - row;
+          const colShift = (row % 2) * 0.5;
+          const colFrac = ((u * 4.0 + colShift) % 1.0);
+          const mortarY = Math.min(rowFrac, 1.0 - rowFrac);
+          const mortarX = Math.min(colFrac, 1.0 - colFrac);
+          const mortar = smoothstep(0.015, 0.045, Math.min(mortarX, mortarY));
+
+          // Subtle moss in weathering streaks
+          const mossMask = smoothstep(0.66, 0.85, baseNoise * 0.65 + streak * 0.45);
+
+          let r = 216 - baseNoise * 38 - vein * 18 + (micro - 0.5) * 18;
+          let g = 205 - baseNoise * 35 - vein * 15 + (micro - 0.5) * 16;
+          let b = 186 - baseNoise * 42 - vein * 12 + (micro - 0.5) * 14;
+
+          r = r * (0.62 + 0.38 * mortar);
+          g = g * (0.62 + 0.38 * mortar);
+          b = b * (0.60 + 0.40 * mortar);
+
+          // Blend moss tint
+          r = r * (1.0 - mossMask * 0.55) + 86 * (mossMask * 0.55);
+          g = g * (1.0 - mossMask * 0.45) + 114 * (mossMask * 0.45);
+          b = b * (1.0 - mossMask * 0.60) + 64 * (mossMask * 0.60);
+
+          imgC.data[idx] = clamp(r, 0, 255);
+          imgC.data[idx + 1] = clamp(g, 0, 255);
+          imgC.data[idx + 2] = clamp(b, 0, 255);
+          imgC.data[idx + 3] = 255;
+
+          const bumpVal = clamp((0.35 + 0.65 * mortar) * (0.55 + micro * 0.45) * 255, 0, 255);
+          imgB.data[idx] = imgB.data[idx + 1] = imgB.data[idx + 2] = bumpVal;
+          imgB.data[idx + 3] = 255;
+
+          const roughVal = clamp((0.52 + (1.0 - mortar) * 0.35 + mossMask * 0.25 + micro * 0.15) * 255, 0, 255);
+          imgR.data[idx] = imgR.data[idx + 1] = imgR.data[idx + 2] = roughVal;
+          imgR.data[idx + 3] = 255;
+        }
+      }
+
+      ctxC.putImageData(imgC, 0, 0);
+      ctxB.putImageData(imgB, 0, 0);
+      ctxR.putImageData(imgR, 0, 0);
+
+      const map = new THREE.CanvasTexture(cCol);
+      const bumpMap = new THREE.CanvasTexture(cBump);
+      const roughnessMap = new THREE.CanvasTexture(cRough);
+      map.colorSpace = THREE.SRGBColorSpace;
+      for (const t of [map, bumpMap, roughnessMap]) {
+        t.wrapS = t.wrapT = THREE.RepeatWrapping;
+        t.repeat.set(2, 2);
+      }
+      return { map, bumpMap, roughnessMap };
+    }
+
+    function createFloorTextures() {
+      const size = 512;
+      const cCol = document.createElement('canvas');
+      const cRough = document.createElement('canvas');
+      const cBump = document.createElement('canvas');
+      cCol.width = cRough.width = cBump.width = size;
+      cCol.height = cRough.height = cBump.height = size;
+
+      const ctxC = cCol.getContext('2d');
+      const ctxR = cRough.getContext('2d');
+      const ctxB = cBump.getContext('2d');
+      const imgC = ctxC.createImageData(size, size);
+      const imgR = ctxR.createImageData(size, size);
+      const imgB = ctxB.createImageData(size, size);
+
+      for (let y = 0; y < size; y++) {
+        const v = y / size;
+        for (let x = 0; x < size; x++) {
+          const u = x / size;
+          const idx = (y * size + x) * 4;
+
+          const dx = u - 0.5;
+          const dy = v - 0.5;
+          const rad = Math.sqrt(dx * dx + dy * dy);
+          const ang = Math.atan2(dy, dx);
+
+          const n = fbm2(u * 10.0, v * 10.0, 4);
+          const micro = fbm2(u * 32.0 + 1.5, v * 32.0 + 7.2, 3);
+          const puddleNoise = fbm2(u * 4.5 + 9.2, v * 4.5 + 3.4, 4);
+          const isPuddle = smoothstep(0.57, 0.65, puddleNoise);
+
+          // Geometric radial + grid stone slabs
+          const gridX = Math.abs(((u * 8.0) % 1.0) - 0.5);
+          const gridY = Math.abs(((v * 8.0) % 1.0) - 0.5);
+          const seam = smoothstep(0.45, 0.49, Math.max(gridX, gridY));
+
+          // Gold inlay rings
+          const ring1 = 1.0 - smoothstep(0.008, 0.018, Math.abs(rad - 0.24));
+          const ring2 = 1.0 - smoothstep(0.008, 0.018, Math.abs(rad - 0.41));
+          const spokes = 1.0 - smoothstep(0.012, 0.025, Math.abs(Math.sin(ang * 6.0)) * rad);
+          const goldMask = clamp(Math.max(ring1, ring2, spokes * smoothstep(0.14, 0.22, rad) * (1.0 - smoothstep(0.41, 0.43, rad))) * (0.6 + n * 0.5), 0.0, 1.0);
+
+          let r = 198 - n * 34 + (micro - 0.5) * 16;
+          let g = 189 - n * 32 + (micro - 0.5) * 15;
+          let b = 172 - n * 35 + (micro - 0.5) * 14;
+
+          // Darken seams & wet stone around puddles
+          r *= (1.0 - seam * 0.42) * (1.0 - isPuddle * 0.28);
+          g *= (1.0 - seam * 0.42) * (1.0 - isPuddle * 0.24);
+          b *= (1.0 - seam * 0.42) * (1.0 - isPuddle * 0.18);
+
+          // Gold inlay
+          r = r * (1.0 - goldMask) + 235 * goldMask;
+          g = g * (1.0 - goldMask) + 195 * goldMask;
+          b = b * (1.0 - goldMask) + 102 * goldMask;
+
+          imgC.data[idx] = clamp(r, 0, 255);
+          imgC.data[idx + 1] = clamp(g, 0, 255);
+          imgC.data[idx + 2] = clamp(b, 0, 255);
+          imgC.data[idx + 3] = 255;
+
+          const rough = clamp((0.68 * (1.0 - isPuddle) + 0.06 * isPuddle) * (1.0 - goldMask * 0.55), 0.04, 0.95);
+          imgR.data[idx] = imgR.data[idx + 1] = imgR.data[idx + 2] = Math.floor(rough * 255);
+          imgR.data[idx + 3] = 255;
+
+          const bump = clamp((1.0 - seam * 0.6) * (0.65 + micro * 0.35) * (1.0 - isPuddle * 0.5) * 255, 0, 255);
+          imgB.data[idx] = imgB.data[idx + 1] = imgB.data[idx + 2] = bump;
+          imgB.data[idx + 3] = 255;
+        }
+      }
+
+      ctxC.putImageData(imgC, 0, 0);
+      ctxR.putImageData(imgR, 0, 0);
+      ctxB.putImageData(imgB, 0, 0);
+
+      const map = new THREE.CanvasTexture(cCol);
+      const roughnessMap = new THREE.CanvasTexture(cRough);
+      const bumpMap = new THREE.CanvasTexture(cBump);
+      map.colorSpace = THREE.SRGBColorSpace;
+      for (const t of [map, roughnessMap, bumpMap]) {
+        t.wrapS = t.wrapT = THREE.RepeatWrapping;
+        t.repeat.set(3, 3);
+      }
+      return { map, roughnessMap, bumpMap };
+    }
+
+    function createRockTextures() {
+      const size = 512;
+      const cCol = document.createElement('canvas');
+      const cBump = document.createElement('canvas');
+      cCol.width = cBump.width = size;
+      cCol.height = cBump.height = size;
+      const ctxC = cCol.getContext('2d');
+      const ctxB = cBump.getContext('2d');
+      const imgC = ctxC.createImageData(size, size);
+      const imgB = ctxB.createImageData(size, size);
+
+      for (let y = 0; y < size; y++) {
+        const v = y / size;
+        for (let x = 0; x < size; x++) {
+          const u = x / size;
+          const idx = (y * size + x) * 4;
+          const strata = Math.sin(v * 34.0 + fbm2(u * 6.0, v * 6.0, 3) * 5.0) * 0.5 + 0.5;
+          const crag = fbm2(u * 14.0, v * 14.0, 4);
+          const detail = fbm2(u * 36.0 + 5.1, v * 36.0 + 1.9, 3);
+
+          const val = crag * 0.55 + strata * 0.25 + detail * 0.20;
+          imgC.data[idx] = clamp(128 + val * 85, 0, 255);
+          imgC.data[idx + 1] = clamp(122 + val * 82, 0, 255);
+          imgC.data[idx + 2] = clamp(118 + val * 76, 0, 255);
+          imgC.data[idx + 3] = 255;
+
+          const b = clamp(val * 255, 0, 255);
+          imgB.data[idx] = imgB.data[idx + 1] = imgB.data[idx + 2] = b;
+          imgB.data[idx + 3] = 255;
+        }
+      }
+      ctxC.putImageData(imgC, 0, 0);
+      ctxB.putImageData(imgB, 0, 0);
+      const map = new THREE.CanvasTexture(cCol);
+      const bumpMap = new THREE.CanvasTexture(cBump);
+      map.colorSpace = THREE.SRGBColorSpace;
+      map.wrapS = map.wrapT = bumpMap.wrapS = bumpMap.wrapT = THREE.RepeatWrapping;
+      map.repeat.set(4, 3);
+      bumpMap.repeat.set(4, 3);
+      return { map, bumpMap };
+    }
+
+    function createCloudTexture() {
+      const size = 256;
+      const canvas = document.createElement('canvas');
+      canvas.width = canvas.height = size;
+      const ctx = canvas.getContext('2d');
+      const img = ctx.createImageData(size, size);
+
+      for (let y = 0; y < size; y++) {
+        const v = (y / size) * 2.0 - 1.0;
+        for (let x = 0; x < size; x++) {
+          const u = (x / size) * 2.0 - 1.0;
+          const idx = (y * size + x) * 4;
+          const r = Math.sqrt(u * u + v * v);
+          const n = fbm2(u * 2.4 + 4.2, v * 2.4 + 7.1, 4);
+          const radial = 1.0 - smoothstep(0.18, 0.96, r + (n - 0.5) * 0.45);
+          const alpha = clamp(radial * (0.65 + n * 0.55), 0.0, 1.0);
+          img.data[idx] = 255;
+          img.data[idx + 1] = 255;
+          img.data[idx + 2] = 255;
+          img.data[idx + 3] = Math.floor(alpha * 255);
+        }
+      }
+      ctx.putImageData(img, 0, 0);
+      const tex = new THREE.CanvasTexture(canvas);
+      tex.colorSpace = THREE.SRGBColorSpace;
+      return tex;
+    }
+
+    function createGlowTexture() {
+      const size = 128;
+      const canvas = document.createElement('canvas');
+      canvas.width = canvas.height = size;
+      const ctx = canvas.getContext('2d');
+      const g = ctx.createRadialGradient(size / 2, size / 2, 0, size / 2, size / 2, size / 2);
+      g.addColorStop(0.0, 'rgba(255,255,255,1.0)');
+      g.addColorStop(0.25, 'rgba(255,244,214,0.65)');
+      g.addColorStop(0.6, 'rgba(255,210,150,0.16)');
+      g.addColorStop(1.0, 'rgba(255,180,120,0.0)');
+      ctx.fillStyle = g;
+      ctx.fillRect(0, 0, size, size);
+      const tex = new THREE.CanvasTexture(canvas);
+      tex.colorSpace = THREE.SRGBColorSpace;
+      return tex;
+    }
+
+    // =========================================================================
+    // 3. RENDERER, SCENE, CAMERA & POST-PROCESSING
+    // =========================================================================
+    const renderer = new THREE.WebGLRenderer({
+      antialias: true,
+      powerPreference: 'high-performance'
+    });
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+    renderer.setSize(window.innerWidth, window.innerHeight);
+    renderer.shadowMap.enabled = true;
+    renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    renderer.toneMappingExposure = 1.06;
+    renderer.outputColorSpace = THREE.SRGBColorSpace;
+    document.body.appendChild(renderer.domElement);
+
+    const scene = new THREE.Scene();
+    const FOG_COLOR = new THREE.Color(0xd8b28e);
+    const FOG_DENSITY = 0.0028;
+    scene.fog = new THREE.FogExp2(FOG_COLOR.getHex(), FOG_DENSITY);
+
+    const camera = new THREE.PerspectiveCamera(46, window.innerWidth / window.innerHeight, 0.25, 900);
+
+    const composer = new EffectComposer(renderer);
+    const renderPass = new RenderPass(scene, camera);
+    composer.addPass(renderPass);
+
+    const bloomPass = new UnrealBloomPass(
+      new THREE.Vector2(window.innerWidth, window.innerHeight),
+      0.42,
+      0.68,
+      0.84
+    );
+    composer.addPass(bloomPass);
+    const outputPass = new OutputPass();
+    composer.addPass(outputPass);
+
+    // =========================================================================
+    // 4. SKY DOME, LIGHTING & PMREM ENVIRONMENT
+    // =========================================================================
+    const SUN_DIR = new THREE.Vector3(-0.48, 0.26, -0.84).normalize();
+
+    const skyUniforms = {
+      uSunDir: { value: SUN_DIR.clone() },
+      uTime: { value: 0.0 }
+    };
+
+    const skyMat = new THREE.ShaderMaterial({
+      side: THREE.BackSide,
+      depthWrite: false,
+      uniforms: skyUniforms,
+      vertexShader: `
+        varying vec3 vWorldDir;
+        void main() {
+          vec4 wp = modelMatrix * vec4(position, 1.0);
+          vWorldDir = normalize(wp.xyz);
+          gl_Position = projectionMatrix * viewMatrix * wp;
+        }
+      `,
+      fragmentShader: `
+        uniform vec3 uSunDir;
+        uniform float uTime;
+        varying vec3 vWorldDir;
+
+        float hash21(vec2 p) {
+          p = fract(p * vec2(123.34, 456.21));
+          p += dot(p, p + 45.32);
+          return fract(p.x * p.y);
+        }
+
+        float vnoise(vec2 p) {
+          vec2 i = floor(p);
+          vec2 f = fract(p);
+          vec2 u = f * f * (3.0 - 2.0 * f);
+          float a = hash21(i);
+          float b = hash21(i + vec2(1.0, 0.0));
+          float c = hash21(i + vec2(0.0, 1.0));
+          float d = hash21(i + vec2(1.0, 1.0));
+          return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+        }
+
+        float fbm(vec2 p) {
+          float s = 0.0;
+          float a = 0.5;
+          for (int i = 0; i < 4; i++) {
+            s += a * vnoise(p);
+            p *= 2.04;
+            a *= 0.5;
+          }
+          return s;
+        }
+
+        void main() {
+          vec3 dir = normalize(vWorldDir);
+          float y = dir.y;
+          float sunDot = max(dot(dir, normalize(uSunDir)), 0.0);
+
+          // Atmospheric gradient
+          vec3 zenithCol = vec3(0.11, 0.24, 0.46);
+          vec3 midSkyCol = vec3(0.32, 0.49, 0.69);
+          vec3 horizonCol = vec3(0.89, 0.72, 0.56);
+          vec3 lowerCol = vec3(0.55, 0.46, 0.52);
+
+          vec3 col = mix(horizonCol, midSkyCol, smoothstep(0.0, 0.26, max(y, 0.0)));
+          col = mix(col, zenithCol, smoothstep(0.22, 0.78, max(y, 0.0)));
+          col = mix(col, lowerCol, smoothstep(0.0, -0.35, y));
+
+          // Mie scattering & sun disc
+          float mieWide = pow(sunDot, 5.0) * 0.48;
+          float mieTight = pow(sunDot, 48.0) * 0.95;
+          float sunDisc = smoothstep(0.9978, 0.9993, sunDot) * 3.8;
+          col += vec3(1.0, 0.78, 0.48) * mieWide;
+          col += vec3(1.0, 0.90, 0.70) * mieTight;
+          col += vec3(1.4, 1.25, 1.0) * sunDisc;
+
+          // High altitude sunlit cirrus wisps
+          if (y > 0.02) {
+            vec2 cuv = dir.xz / (y + 0.24) * 1.45;
+            cuv += vec2(uTime * 0.008, -uTime * 0.004);
+            float c = fbm(cuv * vec2(1.0, 2.3));
+            float cirrus = smoothstep(0.50, 0.80, c) * smoothstep(0.02, 0.18, y) * (1.0 - smoothstep(0.45, 0.9, y));
+            vec3 cirrusCol = mix(vec3(0.95, 0.83, 0.74), vec3(1.25, 0.95, 0.68), pow(sunDot, 3.0));
+            col = mix(col, cirrusCol, cirrus * 0.38);
+          }
+
+          gl_FragColor = vec4(col, 1.0);
+        }
+      `
+    });
+
+    const skyDome = new THREE.Mesh(new THREE.SphereGeometry(480, 48, 32), skyMat);
+    scene.add(skyDome);
+
+    // Build PMREM Environment from sky dome
+    {
+      const pmrem = new THREE.PMREMGenerator(renderer);
+      const envScene = new THREE.Scene();
+      const envSky = new THREE.Mesh(new THREE.SphereGeometry(40, 24, 16), skyMat);
+      envScene.add(envSky);
+      const envRT = pmrem.fromScene(envScene, 0.04);
+      scene.environment = envRT.texture;
+      envSky.geometry.dispose();
+      pmrem.dispose();
+    }
+
+    // Scene Lights
+    const sunLight = new THREE.DirectionalLight(0xffcf8b, 3.2);
+    sunLight.position.copy(SUN_DIR).multiplyScalar(140);
+    sunLight.castShadow = true;
+    sunLight.shadow.mapSize.set(2048, 2048);
+    sunLight.shadow.camera.near = 25;
+    sunLight.shadow.camera.far = 260;
+    sunLight.shadow.camera.left = -52;
+    sunLight.shadow.camera.right = 52;
+    sunLight.shadow.camera.top = 52;
+    sunLight.shadow.camera.bottom = -52;
+    sunLight.shadow.bias = -0.0004;
+    sunLight.shadow.normalBias = 0.035;
+    scene.add(sunLight);
+    scene.add(sunLight.target);
+
+    const hemiLight = new THREE.HemisphereLight(0x7db3e8, 0xd4966a, 1.15);
+    scene.add(hemiLight);
+
+    // Subtle accent point lights
+    const underCrystalLight = new THREE.PointLight(0x3be8ff, 35, 38, 1.6);
+    underCrystalLight.position.set(0, -14, 4);
+    scene.add(underCrystalLight);
+
+    const astrolabeLight = new THREE.PointLight(0xffbe5c, 28, 34, 1.5);
+    astrolabeLight.position.set(0, 26, 0);
+    scene.add(astrolabeLight);
+
+    const treeLight = new THREE.PointLight(0xffe18c, 22, 26, 1.5);
+    treeLight.position.set(22, 6.5, -1.5);
+    scene.add(treeLight);
+
+    const brazierLight = new THREE.PointLight(0xff9442, 18, 22, 1.5);
+    brazierLight.position.set(-7, 3.2, 18.5);
+    scene.add(brazierLight);
+
+    // =========================================================================
+    // 5. SHARED TEXTURES & MATERIALS
+    // =========================================================================
+    const stoneTex = createStoneTextures();
+    const floorTex = createFloorTextures();
+    const rockTex = createRockTextures();
+    const cloudTex = createCloudTexture();
+    const glowTex = createGlowTexture();
+
+    const marbleMat = new THREE.MeshStandardMaterial({
+      color: 0xf4eee4,
+      map: stoneTex.map,
+      bumpMap: stoneTex.bumpMap,
+      bumpScale: 0.08,
+      roughnessMap: stoneTex.roughnessMap,
+      roughness: 0.85,
+      metalness: 0.04
+    });
+
+    const carvedStoneMat = new THREE.MeshStandardMaterial({
+      color: 0xd9d2c7,
+      map: stoneTex.map,
+      bumpMap: stoneTex.bumpMap,
+      bumpScale: 0.14,
+      roughnessMap: stoneTex.roughnessMap,
+      roughness: 0.92,
+      metalness: 0.03
+    });
+
+    const floorMat = new THREE.MeshStandardMaterial({
+      color: 0xffffff,
+      map: floorTex.map,
+      roughnessMap: floorTex.roughnessMap,
+      bumpMap: floorTex.bumpMap,
+      bumpScale: 0.05,
+      roughness: 1.0,
+      metalness: 0.12
+    });
+
+    const goldMat = new THREE.MeshStandardMaterial({
+      color: 0xf3c663,
+      roughness: 0.24,
+      metalness: 0.88,
+      emissive: 0x5c3807,
+      emissiveIntensity: 0.35
+    });
+
+    const aetherCrystalMat = new THREE.MeshStandardMaterial({
+      color: 0x7ef6ff,
+      emissive: 0x26d6ff,
+      emissiveIntensity: 2.2,
+      roughness: 0.14,
+      metalness: 0.15
+    });
+
+    const sunCoreMat = new THREE.MeshStandardMaterial({
+      color: 0xfff0be,
+      emissive: 0xffb338,
+      emissiveIntensity: 3.0,
+      roughness: 0.1,
+      metalness: 0.1
+    });
+
+    // =========================================================================
+    // 6. SEA OF CLOUDS & PARTING HERO CLOUD CURTAINS
+    // =========================================================================
+    const cloudSeaUniforms = {
+      uTime: { value: 0.0 },
+      uSunDir: { value: SUN_DIR.clone() },
+      uFogColor: { value: FOG_COLOR.clone() },
+      uFogDensity: { value: FOG_DENSITY }
+    };
+
+    const cloudSeaGeo = new THREE.PlaneGeometry(640, 640, 140, 140);
+    cloudSeaGeo.rotateX(-Math.PI / 2);
+
+    const cloudSeaMat = new THREE.ShaderMaterial({
+      uniforms: cloudSeaUniforms,
+      vertexShader: `
+        uniform float uTime;
+        varying vec3 vWorldPos;
+        varying float vHeight;
+
+        float hash21(vec2 p) {
+          p = fract(p * vec2(127.1, 311.7));
+          p += dot(p, p + 34.12);
+          return fract(p.x * p.y);
+        }
+
+        float vnoise(vec2 p) {
+          vec2 i = floor(p);
+          vec2 f = fract(p);
+          vec2 u = f * f * (3.0 - 2.0 * f);
+          return mix(
+            mix(hash21(i), hash21(i + vec2(1.0, 0.0)), u.x),
+            mix(hash21(i + vec2(0.0, 1.0)), hash21(i + vec2(1.0, 1.0)), u.x),
+            u.y
+          );
+        }
+
+        float fbm(vec2 p) {
+          float s = 0.0;
+          float a = 0.5;
+          for (int i = 0; i < 4; i++) {
+            s += a * vnoise(p);
+            p *= 2.02;
+            a *= 0.5;
+          }
+          return s;
+        }
+
+        void main() {
+          vec3 pos = position;
+          vec2 drift = vec2(uTime * 0.04, -uTime * 0.02);
+          float h = fbm(pos.xz * 0.024 + drift) * 11.5 + fbm(pos.xz * 0.065 - drift * 1.4) * 4.2;
+          pos.y += h - 25.0;
+          vHeight = h;
+          vec4 wp = modelMatrix * vec4(pos, 1.0);
+          vWorldPos = wp.xyz;
+          gl_Position = projectionMatrix * viewMatrix * wp;
+        }
+      `,
+      fragmentShader: `
+        uniform vec3 uSunDir;
+        uniform vec3 uFogColor;
+        uniform float uFogDensity;
+        varying vec3 vWorldPos;
+        varying float vHeight;
+
+        void main() {
+          vec3 dpdx = dFdx(vWorldPos);
+          vec3 dpdy = dFdy(vWorldPos);
+          vec3 n = normalize(cross(dpdx, dpdy));
+          if (n.y < 0.0) n = -n;
+
+          vec3 sunD = normalize(uSunDir);
+          vec3 viewD = normalize(cameraPosition - vWorldPos);
+          float ndl = clamp(dot(n, sunD) * 0.5 + 0.5, 0.0, 1.0);
+          float crest = smoothstep(4.5, 13.5, vHeight);
+          float backLight = pow(max(dot(-viewD, sunD), 0.0), 4.0) * crest;
+
+          vec3 shadowCol = vec3(0.42, 0.39, 0.52);
+          vec3 litCol = vec3(0.99, 0.90, 0.80);
+          vec3 col = mix(shadowCol, litCol, smoothstep(0.18, 0.92, ndl * 0.68 + crest * 0.42));
+          col += vec3(1.15, 0.82, 0.50) * backLight * 0.55;
+
+          float dist = length(cameraPosition - vWorldPos);
+          float fogFactor = 1.0 - exp(-uFogDensity * uFogDensity * dist * dist);
+          col = mix(col, uFogColor, clamp(fogFactor, 0.0, 1.0));
+
+          gl_FragColor = vec4(col, 1.0);
+        }
+      `
+    });
+    const cloudSea = new THREE.Mesh(cloudSeaGeo, cloudSeaMat);
+    scene.add(cloudSea);
+
+    // Volumetric-look 3D Cloud Puff Clusters (InstancedMesh)
+    function createCloudBankSystem(count, seed) {
+      const rand = mulberry32(seed);
+      const geo = new THREE.PlaneGeometry(1, 1);
+      const uniforms = {
+        uMap: { value: cloudTex },
+        uSunDir: { value: SUN_DIR.clone() },
+        uFogColor: { value: FOG_COLOR.clone() },
+        uFogDensity: { value: FOG_DENSITY },
+        uOpacity: { value: 1.0 }
+      };
+
+      const mat = new THREE.ShaderMaterial({
+        transparent: true,
+        depthWrite: false,
+        uniforms,
+        vertexShader: `
+          varying vec2 vUv;
+          varying vec3 vWorldPos;
+          void main() {
+            vUv = uv;
+            vec4 localCenter = vec4(0.0, 0.0, 0.0, 1.0);
+            #ifdef USE_INSTANCING
+              localCenter = instanceMatrix * localCenter;
+              float scaleX = length(vec3(instanceMatrix[0][0], instanceMatrix[0][1], instanceMatrix[0][2]));
+              float scaleY = length(vec3(instanceMatrix[1][0], instanceMatrix[1][1], instanceMatrix[1][2]));
+            #else
+              float scaleX = 1.0;
+              float scaleY = 1.0;
+            #endif
+            vec4 worldCenter = modelMatrix * localCenter;
+            vec3 camRight = vec3(viewMatrix[0][0], viewMatrix[1][0], viewMatrix[2][0]);
+            vec3 camUp = vec3(viewMatrix[0][1], viewMatrix[1][1], viewMatrix[2][1]);
+            vec3 worldPos = worldCenter.xyz + camRight * position.x * scaleX + camUp * position.y * scaleY;
+            vWorldPos = worldPos;
+            gl_Position = projectionMatrix * viewMatrix * vec4(worldPos, 1.0);
+          }
+        `,
+        fragmentShader: `
+          uniform sampler2D uMap;
+          uniform vec3 uSunDir;
+          uniform vec3 uFogColor;
+          uniform float uFogDensity;
+          uniform float uOpacity;
+          varying vec2 vUv;
+          varying vec3 vWorldPos;
+
+          void main() {
+            vec4 tex = texture2D(uMap, vUv);
+            if (tex.a < 0.02) discard;
+
+            vec3 viewD = normalize(cameraPosition - vWorldPos);
+            vec3 sunD = normalize(uSunDir);
+            float forwardScatter = pow(max(dot(-viewD, sunD), 0.0), 3.0);
+            float topLight = smoothstep(0.12, 0.92, vUv.y);
+
+            vec3 darkTint = vec3(0.48, 0.44, 0.56);
+            vec3 brightTint = vec3(1.04, 0.94, 0.84);
+            vec3 col = mix(darkTint, brightTint, topLight * 0.78 + 0.22);
+            col += vec3(1.15, 0.85, 0.52) * forwardScatter * (1.0 - tex.a * 0.45) * 0.65;
+
+            float dist = length(cameraPosition - vWorldPos);
+            float nearFade = smoothstep(2.5, 10.0, dist);
+            float fogFactor = 1.0 - exp(-uFogDensity * uFogDensity * dist * dist);
+            col = mix(col, uFogColor, clamp(fogFactor * 0.85, 0.0, 1.0));
+
+            gl_FragColor = vec4(col, tex.a * 0.62 * uOpacity * nearFade);
+          }
+        `
+      });
+
+      const mesh = new THREE.InstancedMesh(geo, mat, count);
+      mesh.frustumCulled = false;
+      const items = [];
+      const dummy = new THREE.Object3D();
+
+      for (let i = 0; i < count; i++) {
+        items.push({
+          basePos: new THREE.Vector3(),
+          scale: 12 + rand() * 16,
+          driftAmp: 0.8 + rand() * 1.6,
+          phase: rand() * TWO_PI
+        });
+        dummy.position.set(0, -100, 0);
+        dummy.scale.set(1, 1, 1);
+        dummy.updateMatrix();
+        mesh.setMatrixAt(i, dummy.matrix);
+      }
+      mesh.instanceMatrix.needsUpdate = true;
+      return { mesh, items, uniforms, rand };
+    }
+
+    // Ambient sea-of-clouds puffs
+    const ambientClouds = createCloudBankSystem(210, 101);
+    scene.add(ambientClouds.mesh);
+    for (let i = 0; i < ambientClouds.items.length; i++) {
+      const it = ambientClouds.items[i];
+      const r = ambientClouds.rand;
+      if (i < 130) {
+        // Low cloud sea puffs
+        const ang = r() * TWO_PI;
+        const rad = 28 + r() * 175;
+        it.basePos.set(Math.cos(ang) * rad, -19 + r() * 11, Math.sin(ang) * rad);
+        it.scale = 18 + r() * 26;
+      } else {
+        // High distant cloud banks
+        const ang = r() * TWO_PI;
+        const rad = 95 + r() * 140;
+        it.basePos.set(Math.cos(ang) * rad, -4 + r() * 34, Math.sin(ang) * rad);
+        it.scale = 24 + r() * 34;
+      }
+    }
+
+    // Hero Parting Cloud Curtain (Left & Right halves that split open at t = 7.5..15.5s!)
+    const leftCurtain = createCloudBankSystem(65, 202);
+    const rightCurtain = createCloudBankSystem(65, 303);
+    scene.add(leftCurtain.mesh);
+    scene.add(rightCurtain.mesh);
+
+    for (let i = 0; i < 65; i++) {
+      const l = leftCurtain.items[i];
+      const rl = leftCurtain.rand;
+      l.basePos.set(-34 + rl() * 38, -10 + rl() * 32, 54 + rl() * 26);
+      l.scale = 18 + rl() * 20;
+
+      const r = rightCurtain.items[i];
+      const rr = rightCurtain.rand;
+      r.basePos.set(-4 + rr() * 40, -10 + rr() * 32, 54 + rr() * 26);
+      r.scale = 18 + rr() * 20;
+    }
+
+    // =========================================================================
+    // 7. FLOATING ISLANDS & CITY ARCHITECTURE ("AETHELGARD")
+    // =========================================================================
+    const cityGroup = new THREE.Group();
+    scene.add(cityGroup);
+
+    function createFloatingIslandMesh(radius, depth, seed, hasWaterNotches) {
+      const geo = new THREE.SphereGeometry(1, 96, 54);
+      const pos = geo.attributes.position;
+      const colors = new Float32Array(pos.count * 3);
+
+      const s1 = (seed % 97) * 0.37;
+
+      for (let i = 0; i < pos.count; i++) {
+        let nx = pos.getX(i);
+        let ny = pos.getY(i);
+        let nz = pos.getZ(i);
+
+        const ang = Math.atan2(nz, nx);
+        const rimNoise = fbm3(nx * 2.2 + s1, ny * 1.4, nz * 2.2 - s1, 4);
+        const fineNoise = fbm3(nx * 6.5 - s1, ny * 5.0, nz * 6.5 + s1, 3);
+
+        let px, py, pz;
+        if (ny > 0.04) {
+          // Flat terraced upper plateau
+          const flatR = Math.sqrt(nx * nx + nz * nz);
+          const radialWarp = 1.0 + (rimNoise - 0.5) * 0.28;
+          px = nx * radius * radialWarp;
+          pz = nz * radius * radialWarp;
+
+          // Subtle raised East Sanctuary terrace & Central mound
+          const eastBoost = smoothstep(0.25, 0.72, nx) * smoothstep(-0.35, 0.45, nz) * 1.6;
+          const centerStep = (1.0 - smoothstep(0.18, 0.55, flatR)) * 0.7;
+          py = (ny - 0.04) * 1.4 + eastBoost + centerStep + (fineNoise - 0.5) * 0.35;
+
+          // Carve waterfall notches on main island
+          if (hasWaterNotches) {
+            const notch1 = Math.exp(-Math.pow(ang - Math.atan2(18, 12), 2.0) * 32.0) * smoothstep(0.45, 0.9, flatR);
+            const notch2 = Math.exp(-Math.pow(ang - Math.atan2(-6, -24), 2.0) * 32.0) * smoothstep(0.45, 0.9, flatR);
+            const notch3 = Math.exp(-Math.pow(ang - Math.atan2(-28, 4), 2.0) * 32.0) * smoothstep(0.45, 0.9, flatR);
+            py -= (notch1 + notch2 + notch3) * 1.6;
+          }
+
+          // Vertex coloring: mossy grass on top, rocky rim
+          const grassBlend = smoothstep(0.16, 0.55, ny) * (1.0 - smoothstep(0.75, 0.95, flatR));
+          const rC = 0.42 * (1.0 - grassBlend) + 0.34 * grassBlend;
+          const gC = 0.40 * (1.0 - grassBlend) + 0.48 * grassBlend;
+          const bC = 0.38 * (1.0 - grassBlend) + 0.25 * grassBlend;
+          colors[i * 3] = rC;
+          colors[i * 3 + 1] = gC;
+          colors[i * 3 + 2] = bC;
+        } else {
+          // Craggy inverted jagged rock roots below
+          const tDown = clamp(-ny, 0.0, 1.0);
+          const taper = Math.pow(1.0 - tDown, 0.62);
+          const radialWarp = 1.0 + (rimNoise - 0.5) * 0.45 + (fineNoise - 0.5) * 0.2;
+          const spike = Math.pow(fbm3(nx * 4.0 + s1, ny * 2.5, nz * 4.0, 3), 1.4);
+
+          px = nx * radius * taper * radialWarp;
+          pz = nz * radius * taper * radialWarp;
+          py = -Math.pow(tDown, 0.78) * depth - spike * 6.5 * tDown + 0.1;
+
+          const darkFactor = 1.0 - tDown * 0.55;
+          colors[i * 3] = 0.44 * darkFactor;
+          colors[i * 3 + 1] = 0.41 * darkFactor;
+          colors[i * 3 + 2] = 0.44 * darkFactor;
+        }
+
+        pos.setXYZ(i, px, py, pz);
+      }
+
+      geo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+      geo.computeVertexNormals();
+
+      const mat = new THREE.MeshStandardMaterial({
+        vertexColors: true,
+        map: rockTex.map,
+        bumpMap: rockTex.bumpMap,
+        bumpScale: 0.45,
+        roughness: 0.92,
+        metalness: 0.04
+      });
+
+      const mesh = new THREE.Mesh(geo, mat);
+      mesh.castShadow = true;
+      mesh.receiveShadow = true;
+      return mesh;
+    }
+
+    // Main Floating Island
+    const mainIsland = createFloatingIslandMesh(36, 32, 17, true);
+    cityGroup.add(mainIsland);
+
+    // 5 Satellite Floating Islands
+    const satelliteSpecs = [
+      { pos: [-56, 7, -28], radius: 13, depth: 18, seed: 31 },
+      { pos: [54, 4, -22], radius: 11, depth: 16, seed: 47 },
+      { pos: [-46, -6, 30], radius: 8.5, depth: 13, seed: 63 },
+      { pos: [48, 13, 24], radius: 7.5, depth: 12, seed: 89 },
+      { pos: [4, 16, -64], radius: 15, depth: 21, seed: 113 }
+    ];
+    const satelliteIslands = [];
+    for (const sp of satelliteSpecs) {
+      const m = createFloatingIslandMesh(sp.radius, sp.depth, sp.seed, false);
+      m.position.set(sp.pos[0], sp.pos[1], sp.pos[2]);
+      cityGroup.add(m);
+      satelliteIslands.push({ mesh: m, baseY: sp.pos[1], phase: sp.seed * 0.1 });
+    }
+
+    // Glowing Aether Levitation Crystals under the main island & satellites
+    const crystalGeo = new THREE.OctahedronGeometry(1, 0);
+    const crystalCluster = new THREE.Group();
+    const crystalRand = mulberry32(404);
+    for (let i = 0; i < 24; i++) {
+      const ang = crystalRand() * TWO_PI;
+      const rad = 2 + crystalRand() * 20;
+      const y = -8 - (1.0 - rad / 24) * 18 - crystalRand() * 4;
+      const c = new THREE.Mesh(crystalGeo, aetherCrystalMat);
+      c.position.set(Math.cos(ang) * rad, y, Math.sin(ang) * rad);
+      const sx = 0.55 + crystalRand() * 1.1;
+      const sy = 1.6 + crystalRand() * 2.8;
+      c.scale.set(sx, sy, sx);
+      c.rotation.set((crystalRand() - 0.5) * 0.7, crystalRand() * TWO_PI, (crystalRand() - 0.5) * 0.7);
+      crystalCluster.add(c);
+    }
+    cityGroup.add(crystalCluster);
+
+    // Swaying Hanging Vines beneath the rim
+    const vineMat = new THREE.MeshStandardMaterial({
+      color: 0x3b5c2c,
+      roughness: 0.85,
+      side: THREE.DoubleSide
+    });
+    const vines = [];
+    const vineRand = mulberry32(512);
+    for (let i = 0; i < 42; i++) {
+      const ang = vineRand() * TWO_PI;
+      const rad = 28 + vineRand() * 8;
+      const len = 5 + vineRand() * 11;
+      const vineGeo = new THREE.PlaneGeometry(0.32 + vineRand() * 0.25, len, 1, 8);
+      vineGeo.translate(0, -len / 2, 0);
+      const vMesh = new THREE.Mesh(vineGeo, vineMat);
+      vMesh.position.set(Math.cos(ang) * rad, -0.5 - vineRand() * 2.0, Math.sin(ang) * rad);
+      vMesh.rotation.y = vineRand() * TWO_PI;
+      cityGroup.add(vMesh);
+      vines.push({ mesh: vMesh, baseRotZ: (vineRand() - 0.5) * 0.1, phase: vineRand() * TWO_PI });
+    }
+
+    // Helper: Fluted Column Builder (intact or fractured)
+    function createColumn(height, radius, brokenRatio = 1.0) {
+      const g = new THREE.Group();
+      const plinth = new THREE.Mesh(new THREE.BoxGeometry(radius * 2.8, 0.45, radius * 2.8), marbleMat);
+      plinth.position.y = 0.225;
+      plinth.castShadow = plinth.receiveShadow = true;
+      g.add(plinth);
+
+      const torus = new THREE.Mesh(new THREE.TorusGeometry(radius * 1.15, radius * 0.2, 8, 16), marbleMat);
+      torus.rotation.x = Math.PI / 2;
+      torus.position.y = 0.55;
+      g.add(torus);
+
+      const shaftH = (height - 1.0) * brokenRatio;
+      const shaft = new THREE.Mesh(
+        new THREE.CylinderGeometry(radius * 0.88, radius, shaftH, 16),
+        marbleMat
+      );
+      shaft.position.y = 0.55 + shaftH / 2;
+      shaft.castShadow = shaft.receiveShadow = true;
+      g.add(shaft);
+
+      if (brokenRatio >= 0.98) {
+        const cap = new THREE.Mesh(new THREE.BoxGeometry(radius * 2.6, 0.42, radius * 2.6), marbleMat);
+        cap.position.y = height - 0.21;
+        cap.castShadow = cap.receiveShadow = true;
+        g.add(cap);
+      } else {
+        // Jagged fractured top
+        const chip = new THREE.Mesh(new THREE.DodecahedronGeometry(radius * 0.78, 0), marbleMat);
+        chip.scale.set(1.1, 0.5, 1.0);
+        chip.position.y = 0.55 + shaftH;
+        chip.rotation.set(0.35, 0.4, 0.25);
+        chip.castShadow = true;
+        g.add(chip);
+      }
+      return g;
+    }
+
+    // =========================================================================
+    // 8. GRAND ROTUNDA, CENTRAL SPIRE & CELESTIAL ASTROLABE
+    // =========================================================================
+    const rotundaGroup = new THREE.Group();
+    rotundaGroup.position.set(0, 1.15, 0);
+    cityGroup.add(rotundaGroup);
+
+    // Tiered circular plinth
+    for (let s = 0; s < 3; s++) {
+      const r = 12.2 - s * 1.1;
+      const step = new THREE.Mesh(new THREE.CylinderGeometry(r, r + 0.3, 0.45, 48), marbleMat);
+      step.position.y = s * 0.45 + 0.225;
+      step.receiveShadow = step.castShadow = true;
+      rotundaGroup.add(step);
+    }
+
+    // Mosaic floor disc on top of rotunda
+    const rotundaFloor = new THREE.Mesh(new THREE.CylinderGeometry(9.8, 9.8, 0.08, 48), floorMat);
+    rotundaFloor.position.y = 1.38;
+    rotundaFloor.receiveShadow = true;
+    rotundaGroup.add(rotundaFloor);
+
+    // 12 Columns around rotunda (3 fractured)
+    const rotundaCols = 12;
+    for (let i = 0; i < rotundaCols; i++) {
+      const ang = (i / rotundaCols) * TWO_PI;
+      const isBroken = i === 3 || i === 4 || i === 9;
+      const col = createColumn(8.2, 0.48, isBroken ? 0.48 + (i % 2) * 0.22 : 1.0);
+      col.position.set(Math.cos(ang) * 9.0, 1.35, Math.sin(ang) * 9.0);
+      rotundaGroup.add(col);
+    }
+
+    // Broken curved architrave ring (covering 230 degrees)
+    const architrave = new THREE.Mesh(
+      new THREE.TorusGeometry(9.0, 0.55, 10, 40, Math.PI * 1.35),
+      marbleMat
+    );
+    architrave.rotation.x = Math.PI / 2;
+    architrave.rotation.z = 1.65;
+    architrave.position.y = 9.75;
+    architrave.castShadow = architrave.receiveShadow = true;
+    rotundaGroup.add(architrave);
+
+    // Partial shattered dome ribs
+    for (let i = 0; i < 6; i++) {
+      const ang = 1.7 + (i / 5) * Math.PI * 1.2;
+      const rib = new THREE.Mesh(
+        new THREE.TorusGeometry(9.0, 0.28, 8, 24, Math.PI * 0.36),
+        carvedStoneMat
+      );
+      rib.position.y = 9.9;
+      rib.rotation.y = -ang;
+      rib.castShadow = true;
+      rotundaGroup.add(rib);
+    }
+
+    // Central Spire
+    const spireBase = new THREE.Mesh(new THREE.CylinderGeometry(2.2, 3.0, 4.0, 8), carvedStoneMat);
+    spireBase.position.y = 3.35;
+    spireBase.castShadow = spireBase.receiveShadow = true;
+    rotundaGroup.add(spireBase);
+
+    const spireShaft = new THREE.Mesh(new THREE.CylinderGeometry(0.65, 1.85, 18.5, 8), marbleMat);
+    spireShaft.position.y = 14.5;
+    spireShaft.castShadow = spireShaft.receiveShadow = true;
+    rotundaGroup.add(spireShaft);
+
+    // Golden bands on spire
+    for (const h of [8.5, 14.0, 19.5, 23.2]) {
+      const rad = 1.9 - ((h - 5.0) / 19.0) * 1.15;
+      const band = new THREE.Mesh(new THREE.TorusGeometry(rad, 0.14, 8, 24), goldMat);
+      band.rotation.x = Math.PI / 2;
+      band.position.y = h;
+      rotundaGroup.add(band);
+    }
+
+    // Giant Celestial Astrolabe Rings at spire peak
+    const astrolabeGroup = new THREE.Group();
+    astrolabeGroup.position.set(0, 26.2, 0);
+    rotundaGroup.add(astrolabeGroup);
+
+    const sunCore = new THREE.Mesh(new THREE.OctahedronGeometry(1.15, 1), sunCoreMat);
+    astrolabeGroup.add(sunCore);
+
+    const astrolabeRings = [];
+    const ringConfigs = [
+      { r: 2.8, tube: 0.13, tiltX: 0.35, tiltZ: 0.2 },
+      { r: 4.1, tube: 0.15, tiltX: -0.5, tiltZ: 0.65 },
+      { r: 5.5, tube: 0.17, tiltX: 0.8, tiltZ: -0.35 }
+    ];
+    for (const rc of ringConfigs) {
+      const rg = new THREE.Group();
+      const ringMesh = new THREE.Mesh(new THREE.TorusGeometry(rc.r, rc.tube, 12, 56), goldMat);
+      rg.add(ringMesh);
+      // Add star-nodes on ring
+      for (let k = 0; k < 4; k++) {
+        const a = (k / 4) * TWO_PI;
+        const node = new THREE.Mesh(new THREE.OctahedronGeometry(0.26, 0), aetherCrystalMat);
+        node.position.set(Math.cos(a) * rc.r, Math.sin(a) * rc.r, 0);
+        rg.add(node);
+      }
+      rg.rotation.set(rc.tiltX, 0, rc.tiltZ);
+      astrolabeGroup.add(rg);
+      astrolabeRings.push(rg);
+    }
+
+    // =========================================================================
+    // 9. OVERGROWN COLONNADE, PLAZA FLOOR & GUARDIAN STATUE (SHOT 3 HERO)
+    // =========================================================================
+    const plazaGroup = new THREE.Group();
+    cityGroup.add(plazaGroup);
+
+    // Wet mosaic plaza floor covering SW ruins
+    const plazaFloor = new THREE.Mesh(new THREE.PlaneGeometry(24, 24), floorMat);
+    plazaFloor.rotation.x = -Math.PI / 2;
+    plazaFloor.position.set(-8, 1.08, 17);
+    plazaFloor.receiveShadow = true;
+    plazaGroup.add(plazaFloor);
+
+    // Colonnade Arches along SW avenue
+    const archPoints = [
+      [-11.5, 12.0], [-11.5, 16.5], [-11.5, 21.0],
+      [-5.5, 12.0], [-5.5, 16.5], [-5.5, 21.0]
+    ];
+    for (let i = 0; i < archPoints.length; i++) {
+      const [ax, az] = archPoints[i];
+      const broken = i === 2 || i === 4;
+      const col = createColumn(5.8, 0.36, broken ? 0.62 : 1.0);
+      col.position.set(ax, 1.08, az);
+      plazaGroup.add(col);
+    }
+
+    // Connecting semicircular stone arches along the colonnade
+    const archPositions = [
+      { pos: [-11.5, 6.88, 14.25], rotY: Math.PI / 2, full: true },
+      { pos: [-5.5, 6.88, 14.25], rotY: Math.PI / 2, full: true },
+      { pos: [-8.5, 6.88, 12.0], rotY: 0, full: true },
+      { pos: [-11.5, 6.88, 18.75], rotY: Math.PI / 2, full: false }
+    ];
+    for (const ap of archPositions) {
+      const span = ap.rotY === 0 ? 3.0 : 2.25;
+      const arcAngle = ap.full ? Math.PI : Math.PI * 0.52;
+      const arch = new THREE.Mesh(
+        new THREE.TorusGeometry(span, 0.34, 10, 22, arcAngle),
+        carvedStoneMat
+      );
+      arch.position.set(ap.pos[0], ap.pos[1], ap.pos[2]);
+      arch.rotation.y = ap.rotY;
+      arch.castShadow = arch.receiveShadow = true;
+      plazaGroup.add(arch);
+    }
+
+    // Fallen column drums on the wet mosaic floor
+    for (let d = 0; d < 3; d++) {
+      const drum = new THREE.Mesh(new THREE.CylinderGeometry(0.34, 0.35, 1.35, 14), marbleMat);
+      drum.position.set(-7.5 - d * 1.4, 1.42, 22.8 - d * 0.6);
+      drum.rotation.set(Math.PI / 2, 0.4 + d * 0.7, 0.15);
+      drum.castShadow = drum.receiveShadow = true;
+      plazaGroup.add(drum);
+    }
+
+    // Giant Stone Guardian Statue at (-14.5, 1.08, 13.5) facing plaza
+    const statueGroup = new THREE.Group();
+    statueGroup.position.set(-14.5, 1.08, 13.5);
+    statueGroup.rotation.y = Math.PI * 0.28;
+    plazaGroup.add(statueGroup);
+
+    const stPedestal = new THREE.Mesh(new THREE.BoxGeometry(3.2, 1.4, 3.2), carvedStoneMat);
+    stPedestal.position.y = 0.7;
+    stPedestal.castShadow = stPedestal.receiveShadow = true;
+    statueGroup.add(stPedestal);
+
+    const stLower = new THREE.Mesh(new THREE.CylinderGeometry(0.85, 1.32, 3.2, 12), carvedStoneMat);
+    stLower.position.y = 3.0;
+    stLower.castShadow = stLower.receiveShadow = true;
+    statueGroup.add(stLower);
+
+    const stTorso = new THREE.Mesh(new THREE.CylinderGeometry(1.05, 0.85, 2.0, 10), carvedStoneMat);
+    stTorso.position.y = 5.4;
+    stTorso.castShadow = stTorso.receiveShadow = true;
+    statueGroup.add(stTorso);
+
+    const stShoulderL = new THREE.Mesh(new THREE.BoxGeometry(0.6, 0.6, 1.6), carvedStoneMat);
+    stShoulderL.position.set(-0.95, 5.7, 0.55);
+    stShoulderL.rotation.x = -0.7;
+    stShoulderL.castShadow = true;
+    statueGroup.add(stShoulderL);
+
+    const stShoulderR = stShoulderL.clone();
+    stShoulderR.position.x = 0.95;
+    statueGroup.add(stShoulderR);
+
+    const stHead = new THREE.Mesh(new THREE.DodecahedronGeometry(0.68, 1), carvedStoneMat);
+    stHead.scale.set(0.85, 1.15, 0.95);
+    stHead.position.set(0, 7.05, 0.08);
+    stHead.castShadow = true;
+    statueGroup.add(stHead);
+
+    const stCrown = new THREE.Mesh(new THREE.TorusGeometry(0.95, 0.1, 8, 24), goldMat);
+    stCrown.position.set(0, 7.15, -0.22);
+    statueGroup.add(stCrown);
+
+    const stOrb = new THREE.Mesh(new THREE.IcosahedronGeometry(0.45, 1), aetherCrystalMat);
+    stOrb.position.set(0, 5.3, 1.35);
+    statueGroup.add(stOrb);
+
+    // Stone Brazier Pedestal in Colonnade
+    const brazierPed = new THREE.Mesh(new THREE.CylinderGeometry(0.42, 0.58, 1.35, 10), carvedStoneMat);
+    brazierPed.position.set(-7.0, 1.75, 18.5);
+    brazierPed.castShadow = brazierPed.receiveShadow = true;
+    plazaGroup.add(brazierPed);
+
+    const brazierBowl = new THREE.Mesh(new THREE.CylinderGeometry(0.68, 0.35, 0.45, 12), goldMat);
+    brazierBowl.position.set(-7.0, 2.55, 18.5);
+    plazaGroup.add(brazierBowl);
+
+    const brazierFlame = new THREE.Mesh(
+      new THREE.OctahedronGeometry(0.36, 1),
+      new THREE.MeshStandardMaterial({
+        color: 0xffd28a,
+        emissive: 0xff8c28,
+        emissiveIntensity: 2.8,
+        roughness: 0.2
+      })
+    );
+    brazierFlame.position.set(-7.0, 3.0, 18.5);
+    plazaGroup.add(brazierFlame);
+
+    // =========================================================================
+    // 10. ARCHED AQUEDUCT & CASCADING WATERFALLS
+    // =========================================================================
+    const aqueductGroup = new THREE.Group();
+    cityGroup.add(aqueductGroup);
+
+    const aqCurve = new THREE.CatmullRomCurve3([
+      new THREE.Vector3(3.5, 3.5, 6.0),
+      new THREE.Vector3(7.5, 3.0, 11.5),
+      new THREE.Vector3(11.8, 2.2, 17.5)
+    ]);
+    for (let i = 0; i < 4; i++) {
+      const u = i / 3;
+      const pt = aqCurve.getPointAt(u);
+      const pillar = new THREE.Mesh(new THREE.BoxGeometry(0.95, 3.2, 0.95), carvedStoneMat);
+      pillar.position.set(pt.x, pt.y - 1.5, pt.z);
+      pillar.castShadow = pillar.receiveShadow = true;
+      aqueductGroup.add(pillar);
+    }
+    const aqChannel = new THREE.Mesh(
+      new THREE.TubeGeometry(aqCurve, 20, 0.72, 8, false),
+      carvedStoneMat
+    );
+    aqChannel.scale.set(1.0, 0.55, 1.0);
+    aqChannel.castShadow = aqChannel.receiveShadow = true;
+    aqueductGroup.add(aqChannel);
+
+    // Waterfall Shader
+    const waterfallUniforms = {
+      uTime: { value: 0.0 },
+      uFogColor: { value: FOG_COLOR.clone() },
+      uFogDensity: { value: FOG_DENSITY }
+    };
+
+    const waterfallMat = new THREE.ShaderMaterial({
+      transparent: true,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+      uniforms: waterfallUniforms,
+      vertexShader: `
+        varying vec2 vUv;
+        varying vec3 vWorldPos;
+        void main() {
+          vUv = uv;
+          vec4 wp = modelMatrix * vec4(position, 1.0);
+          vWorldPos = wp.xyz;
+          gl_Position = projectionMatrix * viewMatrix * wp;
+        }
+      `,
+      fragmentShader: `
+        uniform float uTime;
+        uniform vec3 uFogColor;
+        uniform float uFogDensity;
+        varying vec2 vUv;
+        varying vec3 vWorldPos;
+
+        float hash21(vec2 p) {
+          p = fract(p * vec2(127.1, 311.7));
+          p += dot(p, p + 41.3);
+          return fract(p.x * p.y);
+        }
+
+        float vnoise(vec2 p) {
+          vec2 i = floor(p);
+          vec2 f = fract(p);
+          vec2 u = f * f * (3.0 - 2.0 * f);
+          return mix(
+            mix(hash21(i), hash21(i + vec2(1.0, 0.0)), u.x),
+            mix(hash21(i + vec2(0.0, 1.0)), hash21(i + vec2(1.0, 1.0)), u.x),
+            u.y
+          );
+        }
+
+        void main() {
+          vec2 uv1 = vec2(vUv.x * 6.0, vUv.y * 4.0 + uTime * 1.6);
+          vec2 uv2 = vec2(vUv.x * 13.0 + 1.7, vUv.y * 9.0 + uTime * 2.5);
+          float streak = vnoise(uv1) * 0.6 + vnoise(uv2) * 0.4;
+          float foam = smoothstep(0.45, 0.85, streak);
+
+          float edgeFade = smoothstep(0.0, 0.16, vUv.x) * (1.0 - smoothstep(0.84, 1.0, vUv.x));
+          float topFade = smoothstep(1.0, 0.92, vUv.y);
+          float botFade = smoothstep(0.0, 0.25, vUv.y);
+
+          vec3 waterCol = mix(vec3(0.45, 0.72, 0.88), vec3(1.12, 1.02, 0.88), foam);
+          float alpha = edgeFade * botFade * (0.48 + foam * 0.48) * (0.65 + 0.35 * topFade);
+
+          float dist = length(cameraPosition - vWorldPos);
+          float fogFactor = 1.0 - exp(-uFogDensity * uFogDensity * dist * dist);
+          waterCol = mix(waterCol, uFogColor, clamp(fogFactor * 0.85, 0.0, 1.0));
+
+          gl_FragColor = vec4(waterCol, alpha);
+        }
+      `
+    });
+
+    function createWaterfall(x, y, z, rotY, width, height) {
+      const geo = new THREE.PlaneGeometry(width, height, 10, 24);
+      const pos = geo.attributes.position;
+      for (let i = 0; i < pos.count; i++) {
+        const py = pos.getY(i);
+        const t = 1.0 - (py + height / 2) / height; // 0 at top, 1 at bottom
+        const curveOut = Math.sin(clamp(t * 2.2, 0, Math.PI * 0.5)) * 2.8;
+        pos.setZ(i, curveOut);
+      }
+      geo.computeVertexNormals();
+      const mesh = new THREE.Mesh(geo, waterfallMat);
+      mesh.position.set(x, y - height / 2, z);
+      mesh.rotation.y = rotY;
+      cityGroup.add(mesh);
+      return mesh;
+    }
+
+    createWaterfall(13.5, 2.0, 20.5, Math.atan2(13.5, 20.5), 4.2, 26);
+    createWaterfall(-27.5, 0.5, -7.0, Math.atan2(-27.5, -7.0), 3.6, 25);
+    createWaterfall(4.5, 0.5, -31.0, Math.atan2(4.5, -31.0), 4.0, 26);
+
+    // Waterfall mist clouds at splash bases
+    const waterfallMist = createCloudBankSystem(36, 616);
+    scene.add(waterfallMist.mesh);
+    const wfBases = [
+      [15.5, -22, 23.0],
+      [-30.0, -22, -7.5],
+      [5.0, -23, -33.5]
+    ];
+    for (let i = 0; i < 36; i++) {
+      const it = waterfallMist.items[i];
+      const r = waterfallMist.rand;
+      const b = wfBases[i % 3];
+      it.basePos.set(b[0] + (r() - 0.5) * 9, b[1] + r() * 5, b[2] + (r() - 0.5) * 9);
+      it.scale = 8 + r() * 8;
+    }
+
+    // =========================================================================
+    // 11. SANCTUARY TERRACE, REFLECTING POOL & GLOWING TREE (SHOT 4 HERO)
+    // =========================================================================
+    const sanctuaryGroup = new THREE.Group();
+    sanctuaryGroup.position.set(19.0, 2.45, 1.5);
+    cityGroup.add(sanctuaryGroup);
+
+    // Stone Terrace Platform
+    const terrBase = new THREE.Mesh(new THREE.CylinderGeometry(8.5, 9.2, 1.2, 32), marbleMat);
+    terrBase.position.y = -0.3;
+    terrBase.receiveShadow = terrBase.castShadow = true;
+    sanctuaryGroup.add(terrBase);
+
+    // Reflecting Pool
+    const poolRim = new THREE.Mesh(new THREE.TorusGeometry(3.4, 0.25, 10, 32), carvedStoneMat);
+    poolRim.rotation.x = Math.PI / 2;
+    poolRim.position.set(-1.2, 0.32, 0.8);
+    poolRim.receiveShadow = poolRim.castShadow = true;
+    sanctuaryGroup.add(poolRim);
+
+    const poolWater = new THREE.Mesh(
+      new THREE.CircleGeometry(3.3, 32),
+      new THREE.MeshStandardMaterial({
+        color: 0x5aa6c9,
+        roughness: 0.06,
+        metalness: 0.65,
+        emissive: 0x16394d,
+        emissiveIntensity: 0.35
+      })
+    );
+    poolWater.rotation.x = -Math.PI / 2;
+    poolWater.position.set(-1.2, 0.34, 0.8);
+    sanctuaryGroup.add(poolWater);
+
+    // Balustrade posts along cliff overlook
+    for (let i = 0; i < 8; i++) {
+      const ang = -0.55 + (i / 7) * 1.45;
+      const post = new THREE.Mesh(new THREE.CylinderGeometry(0.16, 0.2, 1.1, 8), marbleMat);
+      post.position.set(Math.cos(ang) * 7.8, 0.8, Math.sin(ang) * 7.8);
+      post.castShadow = true;
+      sanctuaryGroup.add(post);
+    }
+
+    // Ancient White-Bark Sanctuary Tree with Glowing Blossoms
+    const treeGroup = new THREE.Group();
+    treeGroup.position.set(3.6, 0.25, -3.0);
+    sanctuaryGroup.add(treeGroup);
+
+    const barkMat = new THREE.MeshStandardMaterial({
+      color: 0xe6dfd6,
+      map: stoneTex.map,
+      bumpMap: stoneTex.bumpMap,
+      bumpScale: 0.12,
+      roughness: 0.88
+    });
+
+    const trunkCurve = new THREE.CatmullRomCurve3([
+      new THREE.Vector3(0, 0, 0),
+      new THREE.Vector3(-0.35, 1.8, 0.2),
+      new THREE.Vector3(0.25, 3.8, -0.15),
+      new THREE.Vector3(0.1, 5.2, 0.1)
+    ]);
+    const trunkMesh = new THREE.Mesh(new THREE.TubeGeometry(trunkCurve, 16, 0.42, 10, false), barkMat);
+    trunkMesh.castShadow = trunkMesh.receiveShadow = true;
+    treeGroup.add(trunkMesh);
+
+    const branchTips = [];
+    const branchSpecs = [
+      [[0.1, 3.2, 0.0], [-1.8, 4.6, 1.2], [-3.0, 5.8, 1.8]],
+      [[0.1, 3.6, -0.1], [1.9, 5.0, 1.1], [2.9, 6.2, 1.5]],
+      [[0.2, 4.0, 0.0], [-1.2, 5.6, -1.6], [-2.1, 6.9, -2.3]],
+      [[0.1, 4.4, 0.0], [1.4, 6.1, -1.4], [2.3, 7.2, -2.0]],
+      [[0.1, 5.0, 0.1], [0.0, 6.7, 0.3], [-0.4, 7.9, 0.1]]
+    ];
+    for (const bs of branchSpecs) {
+      const bc = new THREE.CatmullRomCurve3(bs.map(p => new THREE.Vector3(p[0], p[1], p[2])));
+      const bm = new THREE.Mesh(new THREE.TubeGeometry(bc, 12, 0.16, 8, false), barkMat);
+      bm.castShadow = true;
+      treeGroup.add(bm);
+      branchTips.push(new THREE.Vector3(...bs[1]), new THREE.Vector3(...bs[2]));
+    }
+
+    // Glowing Canopy Blossoms (InstancedMesh)
+    const canopyCount = 160;
+    const canopyGeo = new THREE.IcosahedronGeometry(0.46, 1);
+    const canopyMat = new THREE.MeshStandardMaterial({
+      color: 0xfff0c8,
+      emissive: 0xffc663,
+      emissiveIntensity: 0.92,
+      roughness: 0.65
+    });
+    const canopyMesh = new THREE.InstancedMesh(canopyGeo, canopyMat, canopyCount);
+    canopyMesh.frustumCulled = false;
+    const canopyRand = mulberry32(707);
+    const cDummy = new THREE.Object3D();
+    const cCol = new THREE.Color();
+    for (let i = 0; i < canopyCount; i++) {
+      const tip = branchTips[i % branchTips.length];
+      cDummy.position.set(
+        tip.x + (canopyRand() - 0.5) * 2.6,
+        tip.y + (canopyRand() - 0.35) * 1.8,
+        tip.z + (canopyRand() - 0.5) * 2.6
+      );
+      const sc = 0.65 + canopyRand() * 1.15;
+      cDummy.scale.set(sc * 1.15, sc * 0.85, sc);
+      cDummy.rotation.set(canopyRand() * 3, canopyRand() * 3, 0);
+      cDummy.updateMatrix();
+      canopyMesh.setMatrixAt(i, cDummy.matrix);
+
+      // Mix warm golden blossoms with soft cyan-ivory highlights
+      if (canopyRand() > 0.72) {
+        cCol.setRGB(0.65, 0.98, 1.0);
+      } else {
+        cCol.setRGB(1.0, 0.86 + canopyRand() * 0.14, 0.58 + canopyRand() * 0.25);
+      }
+      canopyMesh.setColorAt(i, cCol);
+    }
+    canopyMesh.instanceMatrix.needsUpdate = true;
+    canopyMesh.instanceColor.needsUpdate = true;
+    treeGroup.add(canopyMesh);
+
+    // =========================================================================
+    // 12. INSTANCED FOLIAGE (GRASS / FERNS & CYPRESS TREES)
+    // =========================================================================
+    const foliageRand = mulberry32(808);
+    const grassCount = 900;
+    const grassGeo = new THREE.ConeGeometry(0.11, 0.85, 4);
+    grassGeo.translate(0, 0.42, 0);
+    const grassMat = new THREE.MeshStandardMaterial({
+      color: 0x5c7f3e,
+      roughness: 0.85
+    });
+    const grassMesh = new THREE.InstancedMesh(grassGeo, grassMat, grassCount);
+    grassMesh.frustumCulled = false;
+    const grassData = [];
+    for (let i = 0; i < grassCount; i++) {
+      const ang = foliageRand() * TWO_PI;
+      const rad = 11.5 + foliageRand() * 20.5;
+      const gx = Math.cos(ang) * rad;
+      const gz = Math.sin(ang) * rad;
+      // Avoid plaza stone floor & sanctuary pool center
+      if (gx > -19 && gx < 3 && gz > 5 && gz < 28) {
+        grassData.push({ x: gx + 24, y: 0.6, z: gz - 28, s: 0.6 + foliageRand() * 0.8, p: foliageRand() * TWO_PI });
+      } else {
+        const eastBoost = smoothstep(0.25, 0.72, gx / 36) * smoothstep(-0.35, 0.45, gz / 36) * 1.4;
+        grassData.push({ x: gx, y: 0.8 + eastBoost, z: gz, s: 0.6 + foliageRand() * 0.9, p: foliageRand() * TWO_PI });
+      }
+    }
+
+    // Cypress-like Sky Pines tucked around outer terraces
+    const pineMat = new THREE.MeshStandardMaterial({ color: 0x2f5434, roughness: 0.88 });
+    const pinePositions = [
+      [-23, 0.9, -12, 1.3], [-18, 0.9, -20, 1.1], [-26, 0.8, 3, 1.0],
+      [14, 1.2, -18, 1.25], [26, 1.4, -12, 1.1], [-20, 0.9, 22, 0.95],
+      [6, 1.0, -24, 1.2], [28, 1.3, 12, 1.05]
+    ];
+    for (const [px, py, pz, ps] of pinePositions) {
+      const pg = new THREE.Group();
+      pg.position.set(px, py, pz);
+      const t = new THREE.Mesh(new THREE.CylinderGeometry(0.14 * ps, 0.24 * ps, 1.6 * ps, 6), barkMat);
+      t.position.y = 0.8 * ps;
+      pg.add(t);
+      for (let tier = 0; tier < 3; tier++) {
+        const cone = new THREE.Mesh(
+          new THREE.ConeGeometry((1.35 - tier * 0.28) * ps, (2.6 - tier * 0.35) * ps, 7),
+          pineMat
+        );
+        cone.position.y = (2.1 + tier * 1.35) * ps;
+        cone.castShadow = cone.receiveShadow = true;
+        pg.add(cone);
+      }
+      cityGroup.add(pg);
+    }
+
+    // =========================================================================
+    // 13. LIVING INHABITANTS: SKY MANTAS, SKY-KEEPERS, SENTINELS & BIRDS
+    // =========================================================================
+    // A. Sky Mantas (3 animated undulating cloud-rays)
+    function createSkyManta(scale, colorHex, glowHex) {
+      const group = new THREE.Group();
+      const segX = 28;
+      const segZ = 18;
+      const geo = new THREE.PlaneGeometry(5.8 * scale, 4.4 * scale, segX, segZ);
+      geo.rotateX(-Math.PI / 2);
+
+      const pos = geo.attributes.position;
+      const basePositions = new Float32Array(pos.count * 3);
+      for (let i = 0; i < pos.count; i++) {
+        const x = pos.getX(i);
+        const z = pos.getZ(i);
+        const nx = x / (2.9 * scale); // -1..1 wingspan
+        const nz = z / (2.2 * scale); // -1..1 front(-1)..back(+1)
+
+        // Sculpt sleek manta wing outline & dorsal thickness
+        const absX = Math.abs(nx);
+        const frontSweep = -0.75 + absX * 0.95;
+        const backSweep = 0.55 - absX * 0.65;
+        const shapedZ = (nz * 0.5 + 0.5) * (backSweep - frontSweep) + frontSweep;
+        const bodyThick = Math.exp(-absX * absX * 14.0) * Math.exp(-nz * nz * 2.5) * 0.42 * scale;
+        const wingPinch = (1.0 - absX * 0.45);
+
+        const fx = nx * 2.9 * scale;
+        const fy = bodyThick;
+        const fz = shapedZ * 2.2 * scale * wingPinch;
+        pos.setXYZ(i, fx, fy, fz);
+        basePositions[i * 3] = fx;
+        basePositions[i * 3 + 1] = fy;
+        basePositions[i * 3 + 2] = fz;
+      }
+      geo.computeVertexNormals();
+
+      const mat = new THREE.MeshStandardMaterial({
+        color: colorHex,
+        emissive: glowHex,
+        emissiveIntensity: 0.72,
+        roughness: 0.32,
+        metalness: 0.12,
+        side: THREE.DoubleSide
+      });
+
+      const bodyMesh = new THREE.Mesh(geo, mat);
+      bodyMesh.castShadow = true;
+      group.add(bodyMesh);
+
+      // Long segmented ribbon tail
+      const tailSegments = [];
+      for (let t = 0; t < 10; t++) {
+        const seg = new THREE.Mesh(
+          new THREE.SphereGeometry(0.14 * scale * (1.0 - t * 0.08), 8, 6),
+          mat
+        );
+        seg.scale.set(0.7, 0.5, 2.2);
+        seg.position.set(0, 0, (1.2 + t * 0.52) * scale);
+        group.add(seg);
+        tailSegments.push(seg);
+      }
+
+      // Glowing bioluminescent wingtip nodes
+      const tipMat = new THREE.MeshStandardMaterial({
+        color: 0xffffff,
+        emissive: glowHex,
+        emissiveIntensity: 2.2
+      });
+      const tipL = new THREE.Mesh(new THREE.SphereGeometry(0.12 * scale, 8, 8), tipMat);
+      const tipR = new THREE.Mesh(new THREE.SphereGeometry(0.12 * scale, 8, 8), tipMat);
+      group.add(tipL, tipR);
+
+      return { group, bodyMesh, geo, basePositions, scale, tailSegments, tipL, tipR };
+    }
+
+    // Elder Sky Manta (Hero in Shot 1 & 2, circling in Shot 5)
+    const elderManta = createSkyManta(1.85, 0x263f6e, 0x45e4ff);
+    scene.add(elderManta.group);
+
+    // Juvenile Sky Manta (glides past Sanctuary waterfall in Shot 4 & circles in Shot 5)
+    const youngManta = createSkyManta(1.05, 0x355182, 0xffcc66);
+    scene.add(youngManta.group);
+
+    // Companion Sky Manta (outer sky in Shot 2 & 5)
+    const companionManta = createSkyManta(1.25, 0x2d4875, 0x62f2ff);
+    scene.add(companionManta.group);
+
+    // Elder Manta flight path: starts right ahead of camera in Shot 1, banks around cloud rift, circles island
+    const elderPath = new THREE.CatmullRomCurve3([
+      new THREE.Vector3(14, -13, 122),
+      new THREE.Vector3(5, -7, 94),
+      new THREE.Vector3(-8, 1, 68),
+      new THREE.Vector3(-28, 10, 42),
+      new THREE.Vector3(-44, 18, 0),
+      new THREE.Vector3(-24, 24, -44),
+      new THREE.Vector3(24, 22, -46),
+      new THREE.Vector3(48, 15, -4),
+      new THREE.Vector3(40, 2, 48),
+      new THREE.Vector3(24, -10, 95)
+    ], true);
+
+    const youngPath = new THREE.CatmullRomCurve3([
+      new THREE.Vector3(38, 9, 32),
+      new THREE.Vector3(31, 6.5, 10),
+      new THREE.Vector3(29, 7.5, -14),
+      new THREE.Vector3(12, 12, -36),
+      new THREE.Vector3(-24, 14, -28),
+      new THREE.Vector3(-34, 9, 10),
+      new THREE.Vector3(-12, 5, 38),
+      new THREE.Vector3(24, 7, 38)
+    ], true);
+
+    const companionPath = new THREE.CatmullRomCurve3([
+      new THREE.Vector3(-36, 14, 30),
+      new THREE.Vector3(-46, 18, -12),
+      new THREE.Vector3(-18, 22, -48),
+      new THREE.Vector3(32, 19, -38),
+      new THREE.Vector3(46, 14, 12),
+      new THREE.Vector3(16, 10, 44)
+    ], true);
+
+    function updateManta(manta, path, u, phaseOffset, loopTime) {
+      const uc = ((u % 1.0) + 1.0) % 1.0;
+      const uNext = ((uc + 0.006) % 1.0 + 1.0) % 1.0;
+      const pos = path.getPointAt(uc);
+      const nextPos = path.getPointAt(uNext);
+      const dir = new THREE.Vector3().subVectors(nextPos, pos).normalize();
+
+      manta.group.position.copy(pos);
+      const lookTarget = new THREE.Vector3().addVectors(pos, dir);
+      manta.group.lookAt(lookTarget);
+      // Slight natural bank roll
+      manta.group.rotateZ(Math.sin(loopTime * (TWO_PI / 50) * 3.0 + phaseOffset) * 0.22);
+
+      // Undulating wing & body deformation
+      const geoPos = manta.geo.attributes.position;
+      const base = manta.basePositions;
+      const flapSpeed = (TWO_PI / 50) * 18.0; // integer 18 cycles per 50s loop
+      const s = manta.scale;
+
+      for (let i = 0; i < geoPos.count; i++) {
+        const bx = base[i * 3];
+        const by = base[i * 3 + 1];
+        const bz = base[i * 3 + 2];
+        const span = Math.abs(bx) / (2.9 * s);
+        const wave = Math.sin(loopTime * flapSpeed - span * 2.7 + bz * 0.25 + phaseOffset);
+        const dy = wave * Math.pow(span, 1.3) * 0.95 * s;
+        geoPos.setY(i, by + dy);
+      }
+      geoPos.needsUpdate = true;
+      manta.geo.computeVertexNormals();
+
+      // Update glowing wingtips
+      const tipWave = Math.sin(loopTime * flapSpeed - 2.7 + phaseOffset) * 0.92 * s;
+      manta.tipL.position.set(-2.85 * s, tipWave, 0.35 * s);
+      manta.tipR.position.set(2.85 * s, tipWave, 0.35 * s);
+
+      // Update tail ribbon wave
+      for (let t = 0; t < manta.tailSegments.length; t++) {
+        const seg = manta.tailSegments[t];
+        const tw = Math.sin(loopTime * flapSpeed - 1.2 - t * 0.55 + phaseOffset);
+        seg.position.y = tw * 0.14 * s * (1 + t * 0.15);
+        seg.position.x = Math.cos(loopTime * flapSpeed * 0.5 - t * 0.4 + phaseOffset) * 0.08 * s * t;
+      }
+    }
+
+    // B. Robed Sky-Keepers (Shot 4 Inhabitants + Aqueduct Watcher)
+    function createSkyKeeper(cloakColor, hasStaff) {
+      const g = new THREE.Group();
+      const cloakMat = new THREE.MeshStandardMaterial({
+        color: cloakColor,
+        roughness: 0.72,
+        metalness: 0.08
+      });
+      const trimMat = goldMat;
+
+      // Flowing lower robe
+      const robe = new THREE.Mesh(new THREE.CylinderGeometry(0.2, 0.52, 1.35, 14), cloakMat);
+      robe.position.y = 0.675;
+      robe.castShadow = robe.receiveShadow = true;
+      g.add(robe);
+
+      // Gold hem ring
+      const hem = new THREE.Mesh(new THREE.TorusGeometry(0.51, 0.025, 6, 20), trimMat);
+      hem.rotation.x = Math.PI / 2;
+      hem.position.y = 0.04;
+      g.add(hem);
+
+      // Mantle / shoulders
+      const mantle = new THREE.Mesh(new THREE.CylinderGeometry(0.16, 0.36, 0.48, 12), cloakMat);
+      mantle.position.y = 1.48;
+      mantle.castShadow = true;
+      g.add(mantle);
+
+      // Hooded head
+      const hood = new THREE.Mesh(new THREE.SphereGeometry(0.19, 12, 10), cloakMat);
+      hood.scale.set(0.95, 1.15, 1.05);
+      hood.position.y = 1.84;
+      hood.castShadow = true;
+      g.add(hood);
+
+      // Glowing visor slit
+      const visor = new THREE.Mesh(
+        new THREE.BoxGeometry(0.14, 0.035, 0.06),
+        sunCoreMat
+      );
+      visor.position.set(0, 1.84, 0.15);
+      g.add(visor);
+
+      // Floating golden halo behind hood
+      const halo = new THREE.Mesh(new THREE.TorusGeometry(0.32, 0.022, 8, 24), trimMat);
+      halo.position.set(0, 1.92, -0.14);
+      g.add(halo);
+
+      let staffPivot = null;
+      if (hasStaff) {
+        staffPivot = new THREE.Group();
+        staffPivot.position.set(0.28, 1.35, 0.1);
+        const pole = new THREE.Mesh(new THREE.CylinderGeometry(0.024, 0.028, 2.05, 8), trimMat);
+        pole.position.set(0, -0.1, 0.25);
+        pole.rotation.x = 0.12;
+        staffPivot.add(pole);
+
+        const staffRing = new THREE.Mesh(new THREE.TorusGeometry(0.16, 0.02, 8, 20), trimMat);
+        staffRing.position.set(0, 1.02, 0.38);
+        staffPivot.add(staffRing);
+
+        const staffGem = new THREE.Mesh(new THREE.OctahedronGeometry(0.09, 0), sunCoreMat);
+        staffGem.position.set(0, 1.02, 0.38);
+        staffPivot.add(staffGem);
+        g.add(staffPivot);
+      }
+
+      return { group: g, staffPivot, halo };
+    }
+
+    const keeper1 = createSkyKeeper(0x1f365c, true);
+    keeper1.group.position.set(17.5, 2.75, 3.6);
+    keeper1.group.rotation.y = Math.PI * 0.45;
+    cityGroup.add(keeper1.group);
+
+    const keeper2 = createSkyKeeper(0x2c476e, false);
+    keeper2.group.position.set(18.9, 2.75, 4.9);
+    keeper2.group.rotation.y = Math.PI * 0.65;
+    cityGroup.add(keeper2.group);
+
+    const keeper3 = createSkyKeeper(0x3a2e54, true);
+    keeper3.group.position.set(7.4, 3.35, 11.4);
+    keeper3.group.rotation.y = -Math.PI * 0.35;
+    cityGroup.add(keeper3.group);
+
+    // Rising Luminous Sky-Lanterns released near Sanctuary Keepers
+    const skyLanterns = [];
+    const lanternMat = new THREE.MeshStandardMaterial({
+      color: 0xffe6a6,
+      emissive: 0xffa638,
+      emissiveIntensity: 2.6,
+      roughness: 0.3
+    });
+    const lanternRand = mulberry32(909);
+    for (let i = 0; i < 12; i++) {
+      const lg = new THREE.Group();
+      const body = new THREE.Mesh(new THREE.CylinderGeometry(0.13, 0.09, 0.28, 6), lanternMat);
+      const rim = new THREE.Mesh(new THREE.TorusGeometry(0.1, 0.014, 6, 12), goldMat);
+      rim.rotation.x = Math.PI / 2;
+      rim.position.y = -0.14;
+      lg.add(body, rim);
+      cityGroup.add(lg);
+      skyLanterns.push({
+        group: lg,
+        startX: 18.2 + (lanternRand() - 0.5) * 3.0,
+        startZ: 3.4 + (lanternRand() - 0.5) * 3.0,
+        offset: lanternRand(),
+        speed: 0.65 + lanternRand() * 0.45,
+        swayPhase: lanternRand() * TWO_PI
+      });
+    }
+
+    // C. Floating Aether Sentinel Constructs
+    function createSentinel() {
+      const g = new THREE.Group();
+      const core = new THREE.Mesh(new THREE.OctahedronGeometry(0.32, 0), aetherCrystalMat);
+      const ringA = new THREE.Mesh(new THREE.TorusGeometry(0.56, 0.04, 8, 24), goldMat);
+      const ringB = new THREE.Mesh(new THREE.TorusGeometry(0.76, 0.035, 8, 24), goldMat);
+      ringB.rotation.x = Math.PI / 2;
+      g.add(core, ringA, ringB);
+      return { group: g, core, ringA, ringB };
+    }
+
+    const sentinels = [];
+    const sentinelBases = [
+      new THREE.Vector3(-8.2, 3.5, 17.5),  // Shot 3 brazier sentinel
+      new THREE.Vector3(-12.5, 4.8, 14.5), // Shot 3 statue sentinel
+      new THREE.Vector3(20.5, 4.6, 1.0),   // Shot 4 sanctuary sentinel
+      new THREE.Vector3(3.5, 4.8, -4.5)    // Rotunda sentinel
+    ];
+    for (let i = 0; i < sentinelBases.length; i++) {
+      const s = createSentinel();
+      s.group.position.copy(sentinelBases[i]);
+      cityGroup.add(s.group);
+      sentinels.push({ ...s, base: sentinelBases[i], phase: i * 1.4 });
+    }
+
+    // D. Flapping White Sky-Birds (36 birds)
+    const birds = [];
+    const birdMat = new THREE.MeshStandardMaterial({
+      color: 0xfffaf2,
+      emissive: 0x6b5642,
+      emissiveIntensity: 0.25,
+      roughness: 0.6,
+      side: THREE.DoubleSide
+    });
+    const birdRand = mulberry32(1024);
+    for (let i = 0; i < 36; i++) {
+      const bg = new THREE.Group();
+      const body = new THREE.Mesh(new THREE.ConeGeometry(0.07, 0.36, 5), birdMat);
+      body.rotation.x = Math.PI / 2;
+      bg.add(body);
+
+      const wingGeo = new THREE.PlaneGeometry(0.42, 0.16);
+      wingGeo.translate(0.21, 0, 0);
+      const wingR = new THREE.Mesh(wingGeo, birdMat);
+      const wingL = new THREE.Mesh(wingGeo, birdMat);
+      wingL.scale.x = -1;
+      bg.add(wingR, wingL);
+      cityGroup.add(bg);
+
+      const isSanctuaryFlock = i < 14;
+      birds.push({
+        group: bg,
+        wingL,
+        wingR,
+        isSanctuaryFlock,
+        center: isSanctuaryFlock ? new THREE.Vector3(22, 6.5, 1) : new THREE.Vector3(0, 21, 0),
+        radius: isSanctuaryFlock ? (4 + birdRand() * 6) : (12 + birdRand() * 14),
+        heightAmp: 1.5 + birdRand() * 2.5,
+        speed: (isSanctuaryFlock ? 2 : 1) * (birdRand() > 0.5 ? 1 : -1),
+        phase: birdRand() * TWO_PI,
+        flapFreq: 6 + Math.floor(birdRand() * 4)
+      });
+    }
+
+    // =========================================================================
+    // 14. VOLUMETRIC GOD-RAYS & GOLDEN DUST MOTES
+    // =========================================================================
+    const godRayMat = new THREE.ShaderMaterial({
+      transparent: true,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+      side: THREE.DoubleSide,
+      uniforms: {
+        uTime: { value: 0.0 },
+        uOpacity: { value: 1.0 }
+      },
+      vertexShader: `
+        varying vec2 vUv;
+        varying vec3 vNormalView;
+        varying vec3 vViewDir;
+        void main() {
+          vUv = uv;
+          vec4 mvPos = modelViewMatrix * vec4(position, 1.0);
+          vNormalView = normalize(normalMatrix * normal);
+          vViewDir = normalize(-mvPos.xyz);
+          gl_Position = projectionMatrix * mvPos;
+        }
+      `,
+      fragmentShader: `
+        uniform float uTime;
+        uniform float uOpacity;
+        varying vec2 vUv;
+        varying vec3 vNormalView;
+        varying vec3 vViewDir;
+
+        void main() {
+          float rim = pow(abs(dot(vNormalView, vViewDir)), 1.6);
+          float lengthFade = smoothstep(0.0, 0.25, vUv.y) * (1.0 - smoothstep(0.45, 1.0, vUv.y));
+          float rayStreak = 0.65 + 0.35 * sin(vUv.x * 24.0 + uTime * 0.4);
+          vec3 col = vec3(1.0, 0.82, 0.50);
+          float alpha = rim * lengthFade * rayStreak * 0.14 * uOpacity;
+          gl_FragColor = vec4(col, alpha);
+        }
+      `
+    });
+
+    const godRays = [];
+    const rayConfigs = [
+      { pos: [-18, 22, -18], scale: [18, 78, 18], rot: [0.65, 0.45, -0.35] },
+      { pos: [10, 26, -24], scale: [22, 85, 22], rot: [0.62, 0.48, -0.32] },
+      { pos: [-10, 10, 12], scale: [6, 26, 6], rot: [0.68, 0.42, -0.35] }
+    ];
+    for (const rc of rayConfigs) {
+      const coneGeo = new THREE.CylinderGeometry(0.35, 1.0, 1.0, 20, 1, true);
+      const ray = new THREE.Mesh(coneGeo, godRayMat);
+      ray.position.set(...rc.pos);
+      ray.scale.set(...rc.scale);
+      ray.rotation.set(...rc.rot);
+      scene.add(ray);
+      godRays.push(ray);
+    }
+
+    // Golden Dust & Blossom Motes (Points)
+    const moteCount = 420;
+    const moteGeo = new THREE.BufferGeometry();
+    const moteBase = new Float32Array(moteCount * 3);
+    const motePos = new Float32Array(moteCount * 3);
+    const moteSeed = new Float32Array(moteCount);
+    const moteRand = mulberry32(2048);
+    for (let i = 0; i < moteCount; i++) {
+      const ang = moteRand() * TWO_PI;
+      const rad = 3 + moteRand() * 44;
+      moteBase[i * 3] = Math.cos(ang) * rad;
+      moteBase[i * 3 + 1] = 1.0 + moteRand() * 24.0;
+      moteBase[i * 3 + 2] = Math.sin(ang) * rad;
+      moteSeed[i] = moteRand() * TWO_PI;
+    }
+    moteGeo.setAttribute('position', new THREE.BufferAttribute(motePos, 3));
+    const moteMat = new THREE.PointsMaterial({
+      color: 0xffe4a8,
+      map: glowTex,
+      size: 0.55,
+      transparent: true,
+      opacity: 0.78,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false
+    });
+    const motePoints = new THREE.Points(moteGeo, moteMat);
+    motePoints.frustumCulled = false;
+    scene.add(motePoints);
+
+    // =========================================================================
+    // 15. CINEMATIC 50-SECOND CAMERA CHOREOGRAPHY
+    // =========================================================================
+    // Shot 1 & 2 (0.0s - 19.0s): Continuous Cloud Sea -> Cloud Rift Reveal -> City Ascent
+    const shot12Pos = new THREE.CatmullRomCurve3([
+      new THREE.Vector3(18, -10.5, 136),
+      new THREE.Vector3(11, -7.8, 114),
+      new THREE.Vector3(3, -4.5, 92),
+      new THREE.Vector3(-4, 1.5, 72),
+      new THREE.Vector3(-12, 8.5, 56),
+      new THREE.Vector3(-22, 13.5, 44)
+    ]);
+    const shot12Look = new THREE.CatmullRomCurve3([
+      new THREE.Vector3(12, -12.0, 116),
+      new THREE.Vector3(5, -7.0, 92),
+      new THREE.Vector3(-2, -1.0, 62),
+      new THREE.Vector3(-2, 7.5, 22),
+      new THREE.Vector3(0, 10.5, 0),
+      new THREE.Vector3(0, 11.0, 0)
+    ]);
+
+    // Shot 3 (19.0s - 29.5s): Inside Overgrown Colonnade & Guardian Statue
+    const shot3Pos = new THREE.CatmullRomCurve3([
+      new THREE.Vector3(-2.2, 2.7, 24.8),
+      new THREE.Vector3(-5.0, 3.1, 21.8),
+      new THREE.Vector3(-7.8, 3.6, 19.0)
+    ]);
+    const shot3Look = new THREE.CatmullRomCurve3([
+      new THREE.Vector3(-12.2, 3.5, 14.8),
+      new THREE.Vector3(-13.4, 4.4, 13.9),
+      new THREE.Vector3(-14.2, 5.4, 13.4)
+    ]);
+
+    // Shot 4 (29.5s - 40.0s): Sanctuary Terrace — Sky-Keepers, Tree & Waterfall
+    const shot4Pos = new THREE.CatmullRomCurve3([
+      new THREE.Vector3(12.8, 4.2, 10.4),
+      new THREE.Vector3(14.0, 4.6, 8.6),
+      new THREE.Vector3(15.4, 5.1, 7.0)
+    ]);
+    const shot4Look = new THREE.CatmullRomCurve3([
+      new THREE.Vector3(18.6, 4.3, 3.4),
+      new THREE.Vector3(20.2, 5.2, 1.4),
+      new THREE.Vector3(22.2, 6.8, -0.8)
+    ]);
+
+    // Shot 5 (40.0s - 50.0s): Celestial Astrolabe Pull-Back into Cloud Mist Seam
+    const shot5Pos = new THREE.CatmullRomCurve3([
+      new THREE.Vector3(8.5, 28.5, 11.5),
+      new THREE.Vector3(22.0, 31.0, 34.0),
+      new THREE.Vector3(44.0, 33.0, 68.0),
+      new THREE.Vector3(36.0, 20.0, 108.0),
+      new THREE.Vector3(22.0, 4.0, 136.0)
+    ]);
+    const shot5Look = new THREE.CatmullRomCurve3([
+      new THREE.Vector3(0.0, 26.5, 0.0),
+      new THREE.Vector3(0.0, 16.0, 0.0),
+      new THREE.Vector3(0.0, 9.0, 0.0),
+      new THREE.Vector3(4.0, 4.0, 10.0),
+      new THREE.Vector3(10.0, -5.0, 40.0)
+    ]);
+
+    const veilEl = document.getElementById('veil');
+    const dummyObj = new THREE.Object3D();
+    const tmpV = new THREE.Vector3();
+
+    function updateCloudBank(bank, t, splitOffsetX, opacityVal) {
+      bank.uniforms.uOpacity.value = opacityVal;
+      for (let i = 0; i < bank.items.length; i++) {
+        const it = bank.items[i];
+        const driftX = Math.sin((t / LOOP_DURATION) * TWO_PI + it.phase) * it.driftAmp + splitOffsetX;
+        const driftY = Math.cos((t / LOOP_DURATION) * TWO_PI + it.phase * 1.3) * (it.driftAmp * 0.45);
+        dummyObj.position.set(it.basePos.x + driftX, it.basePos.y + driftY, it.basePos.z);
+        dummyObj.scale.set(it.scale, it.scale * 0.65, 1.0);
+        dummyObj.updateMatrix();
+        bank.mesh.setMatrixAt(i, dummyObj.matrix);
+      }
+      bank.mesh.instanceMatrix.needsUpdate = true;
+    }
+
+    // =========================================================================
+    // 16. MAIN DETERMINISTIC ANIMATION UPDATE
+    // =========================================================================
+    function updateScene(t) {
+      const normT = t / LOOP_DURATION; // 0..1 exact loop fraction
+      const loopAngle = normT * TWO_PI;
+
+      // Update shaders
+      skyUniforms.uTime.value = t;
+      cloudSeaUniforms.uTime.value = t;
+      waterfallUniforms.uTime.value = t;
+      godRayMat.uniforms.uTime.value = t;
+
+      // Gentle city & satellite float
+      cityGroup.position.y = Math.sin(loopAngle * 2.0) * 0.25;
+      for (const sat of satelliteIslands) {
+        sat.mesh.position.y = sat.baseY + Math.sin(loopAngle * 2.0 + sat.phase) * 0.85;
+      }
+
+      // Celestial Astrolabe rotation (integer revolutions per 50s for seamless loop)
+      astrolabeRings[0].rotation.y = loopAngle * 3.0;
+      astrolabeRings[1].rotation.y = -loopAngle * 2.0;
+      astrolabeRings[2].rotation.z = loopAngle * 1.0;
+      sunCore.rotation.y = loopAngle * 4.0;
+      astrolabeLight.intensity = 26 + Math.sin(loopAngle * 6.0) * 5.0;
+
+      // Under-crystal pulse & brazier flicker
+      aetherCrystalMat.emissiveIntensity = 2.0 + Math.sin(loopAngle * 5.0) * 0.45;
+      underCrystalLight.intensity = 32 + Math.sin(loopAngle * 5.0) * 7.0;
+      brazierFlame.scale.set(
+        1.0 + Math.sin(loopAngle * 14.0) * 0.14,
+        1.0 + Math.cos(loopAngle * 17.0) * 0.22,
+        1.0 + Math.sin(loopAngle * 11.0) * 0.14
+      );
+      brazierLight.intensity = 17 + Math.sin(loopAngle * 16.0) * 3.5;
+
+      // Hanging vines & grass sway
+      for (const v of vines) {
+        v.mesh.rotation.z = v.baseRotZ + Math.sin(loopAngle * 4.0 + v.phase) * 0.08;
+      }
+      for (let i = 0; i < grassData.length; i++) {
+        const g = grassData[i];
+        dummyObj.position.set(g.x, g.y, g.z);
+        dummyObj.rotation.set(
+          Math.sin(loopAngle * 5.0 + g.p) * 0.14,
+          g.p,
+          Math.cos(loopAngle * 4.0 + g.p) * 0.12
+        );
+        dummyObj.scale.set(g.s, g.s, g.s);
+        dummyObj.updateMatrix();
+        grassMesh.setMatrixAt(i, dummyObj.matrix);
+      }
+      grassMesh.instanceMatrix.needsUpdate = true;
+
+      // Parting Cloud Curtain Reveal (opens dramatically between t=7.2s and t=15.0s)
+      const splitProgress = smootherstep(7.2, 15.0, t);
+      const resetCurtain = smoothstep(45.5, 49.5, t); // closes again before loop wraps
+      const openAmt = splitProgress * (1.0 - resetCurtain);
+      const curtainOpacity = 1.0 - smoothstep(13.0, 17.5, t) * (1.0 - resetCurtain);
+      updateCloudBank(leftCurtain, t, -openAmt * 42.0, curtainOpacity);
+      updateCloudBank(rightCurtain, t, openAmt * 42.0, curtainOpacity);
+      updateCloudBank(ambientClouds, t, 0.0, 1.0);
+      updateCloudBank(waterfallMist, t, 0.0, 0.78);
+
+      // Update God-Ray bloom intensity peaking during the reveal
+      const revealGlow = smoothstep(7.5, 11.5, t) * (1.0 - smoothstep(17.0, 20.0, t));
+      godRayMat.uniforms.uOpacity.value = 0.85 + revealGlow * 0.75;
+
+      // Update Sky Mantas
+      // Elder manta positioned so at t=0..9 it leads the camera directly into the cloud cleft!
+      updateManta(elderManta, elderPath, normT, 0.0, t);
+      updateManta(youngManta, youngPath, normT + 0.62, 2.1, t);
+      updateManta(companionManta, companionPath, normT + 0.25, 4.0, t);
+
+      // Update Sky-Keepers & Staff Gesture in Shot 4 (t = 30.5s .. 38.5s)
+      const staffLift = smoothstep(30.5, 33.2, t) * (1.0 - smoothstep(36.8, 39.5, t));
+      if (keeper1.staffPivot) {
+        keeper1.staffPivot.rotation.x = -staffLift * 0.55;
+      }
+      keeper1.halo.rotation.z = loopAngle * 2.0;
+      keeper2.halo.rotation.z = -loopAngle * 2.0;
+      keeper3.halo.rotation.z = loopAngle * 1.5;
+
+      // Update Rising Sky-Lanterns
+      for (const l of skyLanterns) {
+        const lt = (normT * l.speed * 2.0 + l.offset) % 1.0;
+        const rise = lt * 18.0;
+        const fade = smoothstep(0.0, 0.12, lt) * (1.0 - smoothstep(0.75, 1.0, lt));
+        l.group.position.set(
+          l.startX + Math.sin(loopAngle * 3.0 + l.swayPhase) * 1.1 + lt * 2.5,
+          3.8 + rise,
+          l.startZ + Math.cos(loopAngle * 2.0 + l.swayPhase) * 0.9 - lt * 1.4
+        );
+        const s = 0.85 * fade;
+        l.group.scale.set(s, s, s);
+      }
+
+      // Update Aether Sentinels
+      for (const s of sentinels) {
+        s.group.position.y = s.base.y + Math.sin(loopAngle * 4.0 + s.phase) * 0.35;
+        s.core.rotation.y = loopAngle * 6.0 + s.phase;
+        s.ringA.rotation.x = loopAngle * 5.0 + s.phase;
+        s.ringA.rotation.y = loopAngle * 3.0;
+        s.ringB.rotation.z = -loopAngle * 4.0 + s.phase;
+      }
+
+      // Update Flapping White Sky-Birds
+      for (const b of birds) {
+        const ang = loopAngle * b.speed + b.phase;
+        const bx = b.center.x + Math.cos(ang) * b.radius;
+        const bz = b.center.z + Math.sin(ang) * b.radius;
+        const by = b.center.y + Math.sin(ang * 2.0 + b.phase) * b.heightAmp;
+
+        const nextAng = ang + 0.03 * b.speed;
+        const nx = b.center.x + Math.cos(nextAng) * b.radius;
+        const nz = b.center.z + Math.sin(nextAng) * b.radius;
+        const ny = b.center.y + Math.sin(nextAng * 2.0 + b.phase) * b.heightAmp;
+
+        b.group.position.set(bx, by, bz);
+        tmpV.set(nx, ny, nz);
+        b.group.lookAt(tmpV);
+
+        const flap = Math.sin(loopAngle * b.flapFreq * 4.0 + b.phase) * 0.68;
+        b.wingR.rotation.z = flap;
+        b.wingL.rotation.z = -flap;
+      }
+
+      // Update Floating Golden Dust Motes
+      const mAttr = moteGeo.attributes.position;
+      for (let i = 0; i < moteCount; i++) {
+        const s = moteSeed[i];
+        const mx = moteBase[i * 3] + Math.sin(loopAngle * 2.0 + s) * 1.4;
+        const my = moteBase[i * 3 + 1] + Math.cos(loopAngle * 3.0 + s * 1.7) * 0.9;
+        const mz = moteBase[i * 3 + 2] + Math.sin(loopAngle * 2.0 + s * 2.1) * 1.4;
+        mAttr.setXYZ(i, mx, my, mz);
+      }
+      mAttr.needsUpdate = true;
+
+      // =====================================================================
+      // CAMERA CHOREOGRAPHY (50s CINEMATIC CUTS)
+      // =====================================================================
+      let camPos, camLook;
+      if (t < 19.0) {
+        // Shot 1 & 2: Cloud Sea -> Cloud Rift Reveal -> Grand City Ascent
+        const u = smootherstep(0.0, 19.0, t);
+        camPos = shot12Pos.getPointAt(clamp(u, 0, 1));
+        camLook = shot12Look.getPointAt(clamp(u, 0, 1));
+      } else if (t < 29.5) {
+        // Shot 3: Overgrown Colonnade & Guardian Statue
+        const u = clamp((t - 19.0) / 10.5, 0, 1);
+        const su = u * 0.85 + smoothstep(0, 1, u) * 0.15;
+        camPos = shot3Pos.getPointAt(clamp(su, 0, 1));
+        camLook = shot3Look.getPointAt(clamp(su, 0, 1));
+      } else if (t < 40.0) {
+        // Shot 4: Sanctuary Terrace & Those Who Live There
+        const u = clamp((t - 29.5) / 10.5, 0, 1);
+        const su = u * 0.8 + smoothstep(0, 1, u) * 0.2;
+        camPos = shot4Pos.getPointAt(clamp(su, 0, 1));
+        camLook = shot4Look.getPointAt(clamp(su, 0, 1));
+      } else {
+        // Shot 5: Astrolabe Crane Pull-Back into Cloud Mist Seam
+        const u = clamp((t - 40.0) / 10.0, 0, 1);
+        const su = smoothstep(0.0, 1.0, u) * 0.35 + u * 0.65;
+        camPos = shot5Pos.getPointAt(clamp(su, 0, 1));
+        camLook = shot5Look.getPointAt(clamp(su, 0, 1));
+      }
+
+      // Subtle organic camera breathing
+      const breathX = Math.sin(loopAngle * 5.0) * 0.045;
+      const breathY = Math.cos(loopAngle * 4.0) * 0.035;
+      camera.position.set(camPos.x + breathX, camPos.y + breathY, camPos.z);
+      camera.lookAt(camLook);
+
+      // Seamless cloud-transit mist veil at loop boundary (t = 48.6..50.0 & 0.0..1.4)
+      const veilIn = 1.0 - smoothstep(0.0, 1.4, t);
+      const veilOut = smoothstep(48.6, 50.0, t);
+      veilEl.style.opacity = Math.max(veilIn, veilOut).toFixed(4);
+    }
+
+    // =========================================================================
+    // 17. RESIZE & FRAME-DETERMINISTIC RENDER LOOP
+    // =========================================================================
+    function onResize() {
+      const w = window.innerWidth;
+      const h = window.innerHeight;
+      camera.aspect = w / h;
+      camera.updateProjectionMatrix();
+      renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+      renderer.setSize(w, h);
+      composer.setSize(w, h);
+      bloomPass.setSize(w, h);
+    }
+    window.addEventListener('resize', onResize);
+
+    let startTimestamp = null;
+    function animate(timestamp) {
+      requestAnimationFrame(animate);
+      if (startTimestamp === null) {
+        startTimestamp = timestamp;
+      }
+      const elapsedSec = Math.max(0.0, (timestamp - startTimestamp) * 0.001);
+      const loopTime = elapsedSec % LOOP_DURATION;
+      updateScene(loopTime);
+      composer.render();
+    }
+
+    requestAnimationFrame(animate);
+  </script>
+</body>
+</html>

@@ -1,6 +1,6 @@
-# AI が three.js で作った 50 秒の映像 (春の SL)
+# AI が three.js で作った 50 秒の映像 (春の SL・空中都市)
 
-同じ短い文を 4 つの AI に 1 回ずつ渡して、three.js の映像を HTML ファイル 1 枚で作らせた結果です。4 作品あります。動画を作る AI ではなく、AI が書いたコードをブラウザで開いた画面です。
+同じ短い文を 6 つの AI に 1 回ずつ渡して、three.js の映像を HTML ファイル 1 枚で作らせた結果です。10 作品あります。動画を作る AI ではなく、AI が書いたコードをブラウザで開いた画面です。
 
 ブラウザで見る: https://satsuki-c6s.github.io/ai-3d-films/
 
@@ -9,11 +9,13 @@
 
 ## 作品
 
-| お題 | Claude Opus 5.6 | Claude Fable 5.2 | GPT-6.3 Astra | GPT-6.2 Sol | 渡した文 |
-|---|---|---|---|---|---|
-| 春の SL | [見る](https://satsuki-c6s.github.io/ai-3d-films/sl-opus56.html) | [見る](https://satsuki-c6s.github.io/ai-3d-films/sl-fable52.html) | [見る](https://satsuki-c6s.github.io/ai-3d-films/sl-astra63.html) | [見る](https://satsuki-c6s.github.io/ai-3d-films/sl-sol62.html) | [prompt-sl.txt](prompt-sl.txt) |
+| お題 | Claude Opus 5.6 | Claude Fable 5.2 | GPT-6.3 Astra | GPT-6.2 Sol | Gemini Helium | Gemini 4 Hydrogen | 渡した文 |
+|---|---|---|---|---|---|---|---|
+| 春の SL | [見る](https://satsuki-c6s.github.io/ai-3d-films/sl-opus56.html) | [見る](https://satsuki-c6s.github.io/ai-3d-films/sl-fable52.html) | [見る](https://satsuki-c6s.github.io/ai-3d-films/sl-astra63.html) | [見る](https://satsuki-c6s.github.io/ai-3d-films/sl-sol62.html) | - | - | [prompt-sl.txt](prompt-sl.txt) |
+| 空中都市 | [見る](https://satsuki-c6s.github.io/ai-3d-films/sky-opus56.html) | [見る](https://satsuki-c6s.github.io/ai-3d-films/sky-fable52.html) | [見る](https://satsuki-c6s.github.io/ai-3d-films/sky-astra63.html) | [見る](https://satsuki-c6s.github.io/ai-3d-films/sky-sol62.html) | 置いていません | [見る](https://satsuki-c6s.github.io/ai-3d-films/sky-hydrogen4.html) | [prompt-sky.txt](prompt-sky.txt) |
 
 - 開くと自動で始まり、50 秒でくり返します。音はありません
+- 空中都市の Gemini Helium: 黒い四角が激しく点滅するので、開くページは置いていません
 - HTML は、AI が最後に返した `index.html` のままです。書き換えていません (ファイルの名前だけ変えました)
 - three.js (0.170.0) は、各ページが jsDelivr から読み込みます。ネットにつながっている必要があります
 
@@ -25,6 +27,12 @@
 | 春の SL | Claude Fable 5.2 | 43 分 38 秒 | 491 | 0 |
 | 春の SL | GPT-6.3 Astra | 15 分 00 秒 | 2,490 | 0 |
 | 春の SL | GPT-6.2 Sol | 8 分 15 秒 | 1,522 | 0 |
+| 空中都市 | Claude Opus 5.6 | 24 分 27 秒 | 1,563 | 1 |
+| 空中都市 | Claude Fable 5.2 | 40 分 19 秒 | 465 | 0 |
+| 空中都市 | GPT-6.3 Astra | 14 分 39 秒 | 2,711 | 0 |
+| 空中都市 | GPT-6.2 Sol | 7 分 26 秒 | 1,422 | 0 |
+| 空中都市 | Gemini Helium | 4 分 31 秒 | 2,928 | 0 |
+| 空中都市 | Gemini 4 Hydrogen | 3 分 01 秒 | 2,311 | 0 |
 
 ## 作らせ方
 
@@ -32,12 +40,13 @@
 - 道具は渡していません。自分の出力を画面で見ずに書いています。考える量は、どれも high です
 - 返ってきたページを機械で点検し、動かない時だけ、点検の結果の字を返して直させました (2 回まで)
 - GPT の 2 つには、この PC でいつも付けている作業の心得 (約 2KB) も一緒に渡っています
-- Gemini は、契約で使える量が足りず、入れていません
+- Gemini の 2 つは、使った分を払う窓口 (OpenRouter) から、同じ文を 1 回ずつ頼みました
+- 春の SL には、Gemini の作品を入れていません
 
 ## 知っておいてほしい事
 
 - 1 回ずつの結果です。もう一度作らせれば別の物が出ます。順位や、AI の力の差は言えません
-- 作品の中には、カメラが地面の下に入る所があります。直さずに、そのまま置いています
+- 作品の中には、カメラが地面や岩の中に入る所があります。直さずに、そのまま置いています
 - 録画は RTX 5090 の PC で行いました。スマホやノート PC での動きは確かめていません
 - ここまでは AI だけで作った物です。人が指示を足せば、さらに良くなる可能性があります
 - 渡した文と点検は、Claude を使って用意しました。比べる AI の 2 つと同じ会社の AI です
