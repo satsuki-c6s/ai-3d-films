@@ -26,10 +26,10 @@
 | 深海 | [見る](https://satsuki-c6s.github.io/ai-3d-films/umi-opus56.html) | [見る](https://satsuki-c6s.github.io/ai-3d-films/umi-fable52.html) | [見る](https://satsuki-c6s.github.io/ai-3d-films/umi-astra63.html) | [見る](https://satsuki-c6s.github.io/ai-3d-films/umi-sol62.html) | [見る](https://satsuki-c6s.github.io/ai-3d-films/umi-helium.html) | [見る](https://satsuki-c6s.github.io/ai-3d-films/umi-hydrogen4.html) | [見る](https://satsuki-c6s.github.io/ai-3d-films/umi-sonnet56.html) | [prompt-umi.txt](prompt-umi.txt) |
 
 - 開くと自動で始まり、50 秒でくり返します。音はありません
-- 春の SLの Gemini 4 Hydrogen: 黒い四角が、何秒も出たままになる所があります
-- 空中都市の Gemini Helium: 黒い四角が激しく点滅するので、開くページは置いていません
-- 深海の Claude Fable 5.2: 27 秒ごろに、ライトが速く点滅します。光の点滅が苦手な方は開かないでください
-- 深海の Claude Sonnet 5.6: 3 秒ごろに、ライトが速く点滅します。光の点滅が苦手な方は開かないでください
+- 春の SL の Gemini 4 Hydrogen: 黒い四角が、何秒も出たままになる所があります
+- 空中都市 の Gemini Helium: 黒い四角が激しく点滅するので、開くページは置いていません
+- 深海 の Claude Fable 5.2: 27 秒ごろに、ライトが速く点滅します。光の点滅が苦手な方は開かないでください
+- 深海 の Claude Sonnet 5.6: 3 秒ごろに、ライトが速く点滅します。光の点滅が苦手な方は開かないでください
 - HTML は、AI が最後に返した `index.html` のままです。書き換えていません (ファイルの名前だけ変えました)
 - 滝の達人の Gemini Helium: 返事の始めの囲みの記号が抜けていたので、HTML の始まりから終わりまでを取り出しました
 - 滝の達人の Gemini 4 Hydrogen: 完成した HTML の後に、同じ物をもう一度書き始め、返事の長さの上限で切れていました。1 つ目の完成した HTML を置いています
