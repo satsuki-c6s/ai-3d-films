@@ -1,0 +1,222 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<title>春の菜の花畑と小川</title>
+<style>
+  body{margin:0;overflow:hidden;}
+</style>
+</head>
+<body>
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
+  }
+}
+</script>
+<script type="module">
+  import * as THREE from 'three';
+
+  // Renderer
+  const renderer = new THREE.WebGLRenderer({ antialias: true });
+  renderer.setPixelRatio(window.devicePixelRatio);
+  renderer.setSize(window.innerWidth, window.innerHeight);
+  renderer.setClearColor(0x87CEEB, 1);
+  renderer.outputEncoding = THREE.sRGBEncoding;
+  document.body.appendChild(renderer.domElement);
+
+  // Scene
+  const scene = new THREE.Scene();
+
+  // Camera
+  const camera = new THREE.PerspectiveCamera(60, window.innerWidth / window.innerHeight, 0.1, 2000);
+  camera.position.set(0, 20, 50);
+
+  // Lights
+  const hemiLight = new THREE.HemisphereLight(0xffffff, 0x444444, 0.6);
+  scene.add(hemiLight);
+  const dirLight = new THREE.DirectionalLight(0xffffff, 0.8);
+  scene.add(dirLight);
+  scene.add(dirLight.target);
+
+  // Resize handler
+  function onWindowResize() {
+    camera.aspect = window.innerWidth / window.innerHeight;
+    camera.updateProjectionMatrix();
+    renderer.setSize(window.innerWidth, window.innerHeight);
+  }
+  window.addEventListener('resize', onWindowResize, false);
+
+  // Ground (tulip field)
+  const groundGeo = new THREE.PlaneGeometry(600, 600, 128, 128);
+  groundGeo.rotateX(-Math.PI / 2);
+  const posArr = groundGeo.attributes.position.array;
+  for (let i = 0; i < posArr.length; i += 3) {
+    const x = posArr[i];
+    const z = posArr[i + 2];
+    posArr[i + 1] = Math.sin(x * 0.1 + z * 0.1) * 0.2;
+  }
+  groundGeo.attributes.position.needsUpdate = true;
+  groundGeo.computeVertexNormals();
+  const groundMat = new THREE.MeshStandardMaterial({ color: 0x228b22 });
+  const ground = new THREE.Mesh(groundGeo, groundMat);
+  scene.add(ground);
+
+  // River
+  const riverGeo = new THREE.PlaneGeometry(200, 4);
+  riverGeo.rotateX(-Math.PI / 2);
+  const riverMat = new THREE.MeshStandardMaterial({
+    color: 0x3399ff,
+    transparent: true,
+    opacity: 0.8,
+    side: THREE.DoubleSide
+  });
+  const river = new THREE.Mesh(riverGeo, riverMat);
+  river.position.set(80, 0.01, 0);
+  scene.add(river);
+
+  // Track path
+  const pathPts = [
+    new THREE.Vector3(-50, 0, -200),
+    new THREE.Vector3(0, 0, -150),
+    new THREE.Vector3(50, 0, -100),
+    new THREE.Vector3(100, 0, -50),
+    new THREE.Vector3(150, 0, 0),
+    new THREE.Vector3(200, 0, 30),
+    new THREE.Vector3(250, 0, 60),
+    new THREE.Vector3(300, 0, 80),
+    new THREE.Vector3(350, 0, 100),
+    new THREE.Vector3(400, 0, 120)
+  ];
+  const trackCurve = new THREE.CatmullRomCurve3(pathPts, false, 'cubic');
+  const trackTube = new THREE.TubeGeometry(trackCurve, 200, 0.15, 6, false);
+  const trackMat = new THREE.MeshStandardMaterial({ color: 0x444444 });
+  const track = new THREE.Mesh(trackTube, trackMat);
+  scene.add(track);
+
+  // Trees
+  const trunkMat = new THREE.MeshStandardMaterial({ color: 0x8B4513 });
+  const leafMat = new THREE.MeshStandardMaterial({ color: 0x006400 });
+
+  function addTree(x, z) {
+    const trunk = new THREE.Mesh(new THREE.CylinderGeometry(0.3, 0.3, 5, 8), trunkMat);
+    trunk.position.set(x, 2.5, z);
+    trunk.castShadow = true;
+    const leaves = new THREE.Mesh(new THREE.ConeGeometry(1.5, 4, 8), leafMat);
+    leaves.position.set(x, 5, z);
+    scene.add(trunk);
+    scene.add(leaves);
+  }
+
+  for (let i = 0; i < 60; i++) {
+    const x = THREE.MathUtils.lerp(-100, 450, Math.random());
+    const z = THREE.MathUtils.lerp(-50, 50, Math.random());
+    if (Math.abs(z) > 20 || z < -20) addTree(x, z);
+  }
+
+  // Tunnel at start
+  const startPoint = trackCurve.getPointAt(0);
+  const startTangent = trackCurve.getTangentAt(0).normalize();
+  const tunnelRadius = 12;
+  const tunnelLen = 25;
+  const tunnelGeom = new THREE.CylinderGeometry(tunnelRadius, tunnelRadius, tunnelLen, 32);
+  const tunnelMat = new THREE.MeshStandardMaterial({ color: 0x222222 });
+  const tunnel = new THREE.Mesh(tunnelGeom, tunnelMat);
+  const tunnelCenter = startPoint.clone().add(startTangent.clone().multiplyScalar(tunnelLen / 2));
+  tunnel.position.copy(tunnelCenter);
+  tunnel.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), startTangent);
+  scene.add(tunnel);
+
+  // Train model
+  const train = new THREE.Group();
+
+  const bodyMat = new THREE.MeshStandardMaterial({ color: 0xFF6600 });
+  const body = new THREE.Mesh(new THREE.BoxGeometry(12, 4, 6), bodyMat);
+  body.position.set(0, 2, 0);
+  train.add(body);
+
+  const cab = new THREE.Mesh(new THREE.BoxGeometry(6, 4, 4), bodyMat);
+  cab.position.set(-8, 2, 0);
+  train.add(cab);
+
+  const wheelMat = new THREE.MeshStandardMaterial({ color: 0x333333 });
+  const wheelGeom = new THREE.CylinderGeometry(1.5, 1.5, 0.5, 32);
+  wheelGeom.rotateZ(Math.PI / 2);
+
+  const wheelPositions = [
+    { x: -5.5, z: -2.5 },
+    { x: -5.5, z: 2.5 },
+    { x: 5.5, z: -2.5 },
+    { x: 5.5, z: 2.5 }
+  ];
+  wheelPositions.forEach(p => {
+    const wheel = new THREE.Mesh(wheelGeom, wheelMat);
+    wheel.position.set(p.x, 1.5, p.z);
+    train.add(wheel);
+  });
+
+  // Smoke
+  const smokeMat = new THREE.MeshBasicMaterial({
+    color: 0xffffff,
+    transparent: true,
+    opacity: 0.4,
+    depthWrite: false
+  });
+  const smoke = new THREE.Mesh(new THREE.SphereGeometry(0.8, 16, 16), smokeMat);
+  smoke.position.set(-2, 2, 0);
+  smoke.visible = false;
+  train.add(smoke);
+
+  scene.add(train);
+
+  // Camera offset relative to train
+  const camOffsetLocal = new THREE.Vector3(-11, 6, -4);
+  const defaultForward = new THREE.Vector3(1, 0, 0);
+  const startTime = performance.now();
+
+  function animate(now) {
+    requestAnimationFrame(animate);
+
+    const elapsed = (now - startTime) % 50000; // 50s loop
+    const t = elapsed / 50000;
+
+    // Train movement along track
+    const trainPos = trackCurve.getPointAt(t);
+    train.position.copy(trainPos);
+
+    const trainTangent = trackCurve.getTangentAt(t).normalize();
+    const trainQuat = new THREE.Quaternion().setFromUnitVectors(defaultForward, trainTangent);
+    train.quaternion.copy(trainQuat);
+
+    // Smoke
+    if (t < 0.3) {
+      smoke.visible = true;
+      const factor = (0.3 - t) / 0.3;
+      smoke.material.opacity = 0.4 * factor;
+    } else {
+      smoke.visible = false;
+    }
+
+    // Hide tunnel after train emerges
+    if (t > 0.12) tunnel.visible = false;
+
+    // Sun movement
+    const sunAngle = 2 * Math.PI * t;
+    dirLight.position.set(150 * Math.cos(sunAngle), 150, 150 * Math.sin(sunAngle));
+    dirLight.target.position.set(0, 0, 0);
+    dirLight.target.updateMatrixWorld();
+
+    // Camera follow
+    const camOffset = camOffsetLocal.clone().applyQuaternion(trainQuat);
+    camera.position.copy(trainPos.clone().add(camOffset));
+    camera.lookAt(trainPos);
+
+    renderer.render(scene, camera);
+  }
+
+  requestAnimationFrame(animate);
+</script>
+</body>
+</html>

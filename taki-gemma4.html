@@ -1,0 +1,299 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Zen Moment</title>
+    <style>
+        body { margin: 0; overflow: hidden; background-color: #000; }
+        canvas { display: block; width: 100vw; height: 100vh; }
+    </style>
+</head>
+<body>
+    <script type="importmap">
+        {
+            "imports": {
+                "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+                "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
+            }
+        }
+    </script>
+    <script type="module">
+        import * as THREE from 'three';
+
+        const DURATION = 50.0;
+
+        // --- Shaders ---
+
+        const waterVertex = `
+            varying vec2 vUv;
+            varying float vDisp;
+            uniform float uTime;
+            uniform float uImpactTime;
+            uniform vec2 uImpactUV;
+
+            void main() {
+                vUv = uv;
+                float dt = uTime - uImpactTime;
+                float ripple = 0.0;
+                if(dt > 0.0 && dt < 4.0) {
+                    float d = distance(uv, uImpactUV);
+                    ripple = sin(d * 40.0 - dt * 12.0) * exp(-d * 6.0) * 0.15;
+                }
+                float wave = sin(uv.x * 4.0 + uTime) * cos(uv.y * 3.0 - uTime * 0.5) * 0.03;
+                vDisp = ripple + wave;
+                vec3 pos = position + normal * vDisp;
+                gl_Position = projectionMatrix * modelViewMatrix * vec4(pos, 1.0);
+            }
+        `;
+
+        const waterFragment = `
+            varying vec2 vUv;
+            varying float vDisp;
+            uniform vec3 uColor;
+
+            void main() {
+                vec3 color = mix(uColor, vec3(0.4, 0.7, 0.9), vDisp * 2.0);
+                gl_FragColor = vec4(color, 1.0);
+            }
+        `;
+
+        const waterfallVertex = `
+            varying vec2 vUv;
+            void main() {
+                vUv = uv;
+                gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+            }
+        `;
+
+        const waterfallFragment = `
+            varying vec2 vUv;
+            uniform float uTime;
+            void main() {
+                float pattern = fract(vUv.y - uTime * 2.0 + sin(vUv.x * 10.0) * 0.1);
+                float alpha = smoothstep(0.4, 0.5, pattern) * smoothstep(0.6, 0.5, pattern) * 0.5;
+                gl_FragColor = vec4(0.5, 0.7, 1.0, alpha + 0.1);
+            }
+        `;
+
+        const particleVertex = `
+            attribute vec3 aVelocity;
+            attribute float aSize;
+            varying float vAlpha;
+            varying vec3 vColor;
+            uniform float uTime;
+            uniform float uImpactTime;
+
+            void main() {
+                float dt = uTime - uImpactTime;
+                vAlpha = exp(-dt * 0.4);
+                vColor = vec3(1.0, 0.9, 0.5);
+                vec3 pos = position;
+                if (dt > 0.0) {
+                    pos += aVelocity * dt * 2.0;
+                }
+                vec4 mvPosition = modelViewMatrix * vec4(pos, 1.0);
+                gl_PointSize = aSize * (300.0 / -mvPosition.z);
+                gl_Position = projectionMatrix * mvPosition;
+            }
+        `;
+
+        const particleFragment = `
+            varying float vAlpha;
+            varying vec3 vColor;
+            void main() {
+                if (vAlpha <= 0.0) discard;
+                float r = distance(gl_PointCoord, vec2(0.5));
+                if (r > 0.5) discard;
+                gl_FragColor = vec4(vColor, vAlpha * (1.0 - r * 2.0));
+            }
+        `;
+
+        class SceneDirector {
+            constructor() {
+                this.scene = new THREE.Scene();
+                this.scene.background = new THREE.Color(0x010205);
+                this.scene.fog = new THREE.FogExp2(0x010205, 0.04);
+
+                this.camera = new THREE.PerspectiveCamera(50, window.innerWidth / window.innerHeight, 0.1, 1000);
+                this.renderer = new THREE.WebGLRenderer({ antialias: true });
+                this.renderer.setPixelRatio(window.devicePixelRatio);
+                this.renderer.setSize(window.innerWidth, window.innerHeight);
+                document.body.appendChild(this.renderer.domElement);
+
+                this.startTime = performance.now();
+                
+                this.targetCamPos = new THREE.Vector3();
+                this.targetCamLook = new THREE.Vector3();
+                this.camPos = new THREE.Vector3(20, 10, 20);
+                this.camLook = new THREE.Vector3(0, 0, 0);
+
+                this.init();
+                this.animate();
+                window.addEventListener('resize', () => this.onResize());
+            }
+
+            init() {
+                // Lighting
+                const amb = new THREE.AmbientLight(0x222244, 0.8);
+                this.scene.add(amb);
+                const pt = new THREE.PointLight(0xffffff, 5, 20);
+                pt.position.set(5, 10, 5);
+                this.scene.add(pt);
+
+                // Waterfall
+                const wfGeo = new THREE.PlaneGeometry(12, 25);
+                this.waterfallMat = new THREE.ShaderMaterial({
+                    uniforms: { uTime: { value: 0 } },
+                    vertexShader: waterfallVertex,
+                    fragmentShader: waterfallFragment,
+                    transparent: true,
+                    side: THREE.DoubleSide,
+                    blending: THREE.AdditiveBlending
+                });
+                const wf = new THREE.Mesh(wfGeo, this.waterfallMat);
+                wf.position.set(0, 10, -4);
+                this.scene.add(wf);
+
+                // Water Surface
+                this.waterSurface = new THREE.Mesh(
+                    new THREE.PlaneGeometry(60, 60, 100, 100),
+                    new THREE.ShaderMaterial({
+                        uniforms: {
+                            uTime: { value: 0 },
+                            uImpactTime: { value: -10 },
+                            uImpactUV: { value: new THREE.Vector2(0.5, 0.5) },
+                            uColor: { value: new THREE.Color(0x020a1a) }
+                        },
+                        vertexShader: waterVertex,
+                        fragmentShader: waterFragment,
+                        transparent: true
+                    })
+                );
+                this.waterSurface.rotation.x = -Math.PI / 2;
+                this.scene.add(this.waterSurface);
+
+                // Master (Stylized)
+                this.master = new THREE.Group();
+                const body = new THREE.Mesh(new THREE.CylinderGeometry(0.4, 0.5, 1.5, 16), new THREE.MeshStandardMaterial({ color: 0x111111, roughness: 0.8 }));
+                this.master.add(body);
+                const head = new THREE.Mesh(new THREE.SphereGeometry(0.35, 16, 16), new THREE.MeshStandardMaterial({ color: 0x111111, roughness: 0.8 }));
+                head.position.y = 1.1;
+                this.master.add(head);
+                this.master.position.set(3, 0, -1);
+                this.scene.add(this.master);
+
+                // Leaf
+                this.leaf = new THREE.Mesh(
+                    new THREE.PlaneGeometry(0.3, 0.3),
+                    new THREE.MeshBasicMaterial({ color: 0x33aa33, side: THREE.DoubleSide, transparent: true })
+                );
+                this.scene.add(this.leaf);
+
+                // Particles
+                const pCount = 1500;
+                const pGeo = new THREE.BufferGeometry();
+                const pos = new Float32Array(pCount * 3);
+                const vel = new Float32Array(pCount * 3);
+                const sizes = new Float32Array(pCount);
+                for(let i=0; i<pCount; i++) {
+                    pos[i*3] = 0; pos[i*3+1] = 0.1; pos[i*3+2] = 0;
+                    const theta = Math.random() * Math.PI * 2;
+                    const phi = Math.random() * Math.PI;
+                    const spd = 1.5 + Math.random() * 2.0;
+                    vel[i*3] = Math.cos(theta) * spd;
+                    vel[i*3+1] = Math.sin(phi) * spd * 2.0;
+                    vel[i*3+2] = Math.sin(theta) * spd;
+                    sizes[i] = 0.05 + Math.random() * 0.1;
+                }
+                pGeo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+                pGeo.setAttribute('aVelocity', new THREE.BufferAttribute(vel, 3));
+                pGeo.setAttribute('aSize', new THREE.BufferAttribute(sizes, 1));
+                this.particles = new THREE.Points(pGeo, new THREE.ShaderMaterial({
+                    uniforms: { uTime: { value: 0 }, uImpactTime: { value: -10 } },
+                    vertexShader: particleVertex,
+                    fragmentShader: particleFragment,
+                    transparent: true,
+                    blending: THREE.AdditiveBlending,
+                    depthWrite: false
+                }));
+                this.scene.add(this.particles);
+            }
+
+            onResize() {
+                this.camera.aspect = window.innerWidth / window.innerHeight;
+                this.camera.updateProjectionMatrix();
+                this.renderer.setSize(window.innerWidth, window.innerHeight);
+            }
+
+            animate() {
+                requestAnimationFrame(() => this.animate());
+                const now = performance.now();
+                const elapsed = (now - this.startTime) / 1000;
+                const t = elapsed % DURATION;
+
+                // --- Logic Update ---
+                this.waterfallMat.uniforms.uTime.value = t;
+                this.waterSurface.material.uniforms.uTime.value = t;
+                this.particles.material.uniforms.uTime.value = t;
+
+                const loopStart = Math.floor(elapsed / DURATION) * DURATION;
+                const impactT = 30.0;
+                const absImpactT = loopStart + impactT;
+
+                if (t >= impactT - 0.1 && t < impactT + 0.1) {
+                    this.waterSurface.material.uniforms.uImpactTime.value = impactT;
+                    this.waterSurface.material.uniforms.uImpactUV.value.set(0.5, 0.5);
+                    this.particles.material.uniforms.uImpactTime.value = impactT;
+                } else if (t > impactT + 5.0) {
+                    this.waterSurface.material.uniforms.uImpactTime.value = -10;
+                    this.particles.material.uniforms.uImpactTime.value = -10;
+                }
+
+                // Leaf logic
+                if (t < 30.0) {
+                    this.leaf.visible = true;
+                    this.leaf.position.set(Math.sin(t*2.0)*0.5, 12.0 - t*0.4, -1.5);
+                    this.leaf.rotation.z = t * 3.0;
+                    this.leaf.rotation.y = t * 2.0;
+                } else {
+                    this.leaf.visible = false;
+                }
+
+                this.master.scale.y = 1.0 + Math.sin(t * 2.0) * 0.02;
+
+                // --- Camera Logic ---
+                if (t < 15) {
+                    this.targetCamPos.set(20, 10, 20);
+                    this.targetCamLook.set(0, 1, 0);
+                } else if (t < 25) {
+                    const p = (t - 15) / 10;
+                    this.targetCamPos.set(3 + p * 2, 2, -2 + p * 2);
+                    this.targetCamLook.set(3, 1, -2);
+                } else if (t < 30) {
+                    const p = (t - 25) / 5;
+                    this.targetCamPos.set(0, 0.5, 5 - p * 4);
+                    this.targetCamLook.set(0, 0, 0);
+                } else if (t < 40) {
+                    const p = (t - 30) / 10;
+                    this.targetCamPos.set(0, 5, 15 * p);
+                    this.targetCamLook.set(0, 0, 0);
+                } else {
+                    const p = (t - 40) / 10;
+                    this.targetCamPos.lerp(new THREE.Vector3(20, 10, 20), p);
+                    this.targetCamLook.lerp(new THREE.Vector3(0, 1, 0), p);
+                }
+
+                this.camPos.lerp(this.targetCamPos, 0.05);
+                this.camLook.lerp(this.targetCamLook, 0.05);
+                this.camera.position.copy(this.camPos);
+                this.camera.lookAt(this.camLook);
+
+                this.renderer.render(this.scene, this.camera);
+            }
+        }
+
+        new SceneDirector();
+    </script>
+</body>
+</html>

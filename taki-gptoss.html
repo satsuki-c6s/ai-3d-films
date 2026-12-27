@@ -1,0 +1,255 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<title>Three.js 50 秒映像作品</title>
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
+  }
+}
+</script>
+<style>
+body{margin:0;overflow:hidden;background:#000;}
+</style>
+</head>
+<body>
+<script type="module">
+import * as THREE from 'three';
+
+// ---------- シーン、カメラ、レンダラー ----------
+const startTime = performance.now();
+let prevTime = startTime;
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x010326);
+
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setSize(window.innerWidth, window.innerHeight);
+renderer.setPixelRatio(window.devicePixelRatio);
+document.body.appendChild(renderer.domElement);
+
+const camera = new THREE.PerspectiveCamera(45, window.innerWidth / window.innerHeight, 0.1, 2000);
+camera.position.set(20, 12, 5);
+scene.add(camera);
+
+window.addEventListener('resize', () => {
+  camera.aspect = window.innerWidth / window.innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(window.innerWidth, window.innerHeight);
+});
+
+// ---------- ライティング ----------
+const ambient = new THREE.AmbientLight(0xffffff, 0.4);
+scene.add(ambient);
+const dirLight = new THREE.DirectionalLight(0xffffff, 0.8);
+dirLight.position.set(5, 15, 5);
+scene.add(dirLight);
+
+// ---------- 星空 ----------
+const starCount = 1200;
+const starGeometry = new THREE.BufferGeometry();
+const starPositions = new Float32Array(starCount * 3);
+for (let i = 0; i < starCount; i++) {
+  const theta = Math.random() * 2 * Math.PI;
+  const phi = Math.acos(2 * Math.random() - 1);
+  const r = 120 + Math.random() * 80;
+  starPositions[i * 3] = r * Math.sin(phi) * Math.cos(theta);
+  starPositions[i * 3 + 1] = r * Math.sin(phi) * Math.sin(theta);
+  starPositions[i * 3 + 2] = r * Math.cos(phi);
+}
+starGeometry.setAttribute('position', new THREE.BufferAttribute(starPositions, 3));
+const starMaterial = new THREE.PointsMaterial({ color: 0xffffff, size: 0.5, sizeAttenuation: true });
+const stars = new THREE.Points(starGeometry, starMaterial);
+scene.add(stars);
+
+// ---------- 滝 ----------
+const waterfallGeom = new THREE.PlaneGeometry(3, 20, 1, 100);
+waterfallGeom.rotateY(Math.PI / 2); // Norm = +X
+const waterfallMat = new THREE.MeshLambertMaterial({ color: 0x4285b8, transparent: true, opacity: 0.8 });
+const waterfall = new THREE.Mesh(waterfallGeom, waterfallMat);
+waterfall.position.set(0, 10, 0);
+scene.add(waterfall);
+
+// ---------- 水面 ----------
+const waterGeom = new THREE.PlaneGeometry(200, 200, 64, 64);
+waterGeom.rotateX(-Math.PI / 2); // horizontal
+const waterMat = new THREE.MeshPhongMaterial({ color: 0x224488, flatShading: false });
+const water = new THREE.Mesh(waterGeom, waterMat);
+water.position.set(0, 0, 0);
+scene.add(water);
+
+// ---------- 達人 ----------
+const master = new THREE.Group();
+
+// torso
+const torsoGeom = new THREE.CylinderGeometry(0.3, 0.3, 1.2, 32);
+const torsoMat = new THREE.MeshLambertMaterial({ color: 0x8f7c7f });
+const torso = new THREE.Mesh(torsoGeom, torsoMat);
+torso.position.set(0, 0.6, 0);
+master.add(torso);
+
+// head
+const headGeom = new THREE.SphereGeometry(0.25, 32, 32);
+const headMat = new THREE.MeshLambertMaterial({ color: 0xe0c6aa });
+const head = new THREE.Mesh(headGeom, headMat);
+head.position.set(0, 1.35, 0);
+master.add(head);
+
+// legs
+const legGeom = new THREE.CylinderGeometry(0.07, 0.07, 0.8, 16);
+const legMat = new THREE.MeshLambertMaterial({ color: 0x8f7c7f });
+const legL = new THREE.Mesh(legGeom, legMat);
+legL.position.set(0.12, -0.25, 0);
+master.add(legL);
+const legR = new THREE.Mesh(legGeom, legMat);
+legR.position.set(-0.12, -0.25, 0);
+master.add(legR);
+
+// master position
+master.position.set(-6, 0, 0);
+scene.add(master);
+
+// ---------- 葉 ----------
+const leafGeom = new THREE.PlaneGeometry(1.5, 0.5);
+const leafMat = new THREE.MeshLambertMaterial({ color: 0x3cb878 });
+const leaf = new THREE.Mesh(leafGeom, leafMat);
+leaf.position.set(0, 12, 0);
+scene.add(leaf);
+
+// ---------- リップル ----------
+const ripple = {
+  active: false,
+  start: 0,
+  life: 4,          // seconds
+  centerX: 0,
+  centerZ: 0,
+  amp: 0.3,
+  speed: 6,
+  glow: null
+};
+
+let leafHasDropped = false;
+const dropTime = 20;            // 何秒で葉が水面に落ちるか
+const startLeafY = 12;          // 葉の初期高さ
+
+// ---------- アニメーション ----------
+function animate(now) {
+  const elapsed = (now - startTime) / 1000;          // 経過秒
+  const tSec = elapsed % 50;                         // 0〜50
+
+  // ループ開始時にリセット
+  if (tSec < 0.02) {
+    leafHasDropped = false;
+    leaf.rotation.y = 0;
+  }
+
+  // カメラパス（円周）
+  const angle = (tSec / 50) * 2 * Math.PI;
+  const camRadius = 22;
+  const camHeight = 12 + 2 * Math.sin(angle * 3);
+  const camZOffset = 2;
+  camera.position.set(
+    camRadius * Math.cos(angle),
+    camHeight,
+    camRadius * Math.sin(angle) + camZOffset
+  );
+  camera.lookAt(0, 0, 0);
+
+  // 葉の落下
+  if (tSec < dropTime) {
+    leaf.position.y = startLeafY * (1 - tSec / dropTime);
+  } else {
+    leaf.position.y = 0;
+  }
+
+  // 葉のゆっくり旋回
+  const delta = (now - prevTime) / 1000;
+  leaf.rotation.y += 0.5 * delta;
+
+  // 達人の呼吸
+  const breathScale = 1 + 0.02 * Math.sin((elapsed * 2 * Math.PI) / 3);
+  master.scale.y = breathScale;
+
+  // 葉が水面に到達した時点でリップル開始
+  if (!leafHasDropped && leaf.position.y <= 0) {
+    leafHasDropped = true;
+    ripple.active = true;
+    ripple.start = now;
+    ripple.centerX = leaf.position.x;
+    ripple.centerZ = leaf.position.z;
+
+    if (!ripple.glow) {
+      const glowGeom = new THREE.SphereGeometry(0.5, 32, 32);
+      const glowMat = new THREE.MeshBasicMaterial({
+        color: 0xffffff,
+        transparent: true,
+        opacity: 0.8,
+        blending: THREE.AdditiveBlending
+      });
+      ripple.glow = new THREE.Mesh(glowGeom, glowMat);
+      ripple.glow.position.set(ripple.centerX, 0.6, ripple.centerZ);
+      scene.add(ripple.glow);
+    } else {
+      ripple.glow.position.set(ripple.centerX, 0.6, ripple.centerZ);
+      ripple.glow.material.opacity = 0.8;
+      ripple.glow.scale.set(1, 1, 1);
+    }
+  }
+
+  // リップル（波紋）的変形
+  if (ripple.active) {
+    const rippleTime = (now - ripple.start) / 1000;
+    if (rippleTime > ripple.life) {
+      ripple.active = false;
+      if (ripple.glow) {
+        scene.remove(ripple.glow);
+        ripple.glow = null;
+      }
+    } else {
+      const positions = water.geometry.attributes.position.array;
+      const len = positions.length / 3;
+      const ox = ripple.centerX, oz = ripple.centerZ;
+      const amp = ripple.amp, speed = ripple.speed;
+      for (let i = 0; i < len; i++) {
+        const idx = i * 3;
+        const vx = positions[idx];
+        const vz = positions[idx + 2];
+        const dx = vx - ox;
+        const dz = vz - oz;
+        const dist = Math.hypot(dx, dz);
+        if (dist < 15) {
+          const disp = amp * Math.sin((dist - speed * rippleTime)) / (dist + 0.1);
+          positions[idx + 1] = disp;
+        } else {
+          positions[idx + 1] = 0;
+        }
+      }
+      water.geometry.attributes.position.needsUpdate = true;
+      water.geometry.computeVertexNormals();
+    }
+  }
+
+  // グローのスケール／透明度アニメーション
+  if (ripple.glow && ripple.active) {
+    const glowTime = (now - ripple.start) / 1000;
+    const t = glowTime / ripple.life;
+    ripple.glow.scale.set(1 + 2 * t, 1 + 2 * t, 1 + 2 * t);
+    ripple.glow.material.opacity = 0.8 * (1 - t);
+  }
+
+  // 水面の色のバリエーション
+  const hueShift = 0.5 + 0.01 * Math.sin(0.05 * elapsed);
+  waterMat.color.setHSL(hueShift, 0.5, 0.6);
+
+  renderer.render(scene, camera);
+
+  prevTime = now;
+  requestAnimationFrame(animate);
+}
+requestAnimationFrame(animate);
+</script>
+</body>
+</html>

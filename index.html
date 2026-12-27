@@ -30,7 +30,7 @@
 <body>
 <div class="wrap">
   <h1>AI が three.js で作った 50 秒の映像</h1>
-  <p class="lead">同じ短い文を、7 つの AI に 1 回ずつ渡して、コードで作らせた映像です。動画を作る AI ではありません。カードを押すと、その作品がブラウザで動きます (50 秒でくり返し・音は無し)。</p>
+  <p class="lead">同じ短い文を、7 つの AI に 1 回ずつ渡して、コードで作らせた映像です。動画を作る AI ではありません。カードを押すと、その作品がブラウザで動きます (50 秒でくり返し・音は無し)。家の PC で動く AI の 20 作品は、<a href="#home-pc" style="color:inherit">下のほう</a>にあります。</p>
   <h2>春の SL</h2>
   <div class="grid">
     <a class="card" href="sl-opus56.html"><img src="images/sl-opus56.jpg" width="960" height="540" alt="Claude Opus 5.6 が作った「春の SL」の 1 場面" loading="lazy"><span class="cap"><span class="name">Claude Opus 5.6</span></span></a>
@@ -71,9 +71,44 @@
     <a class="card" href="umi-hydrogen4.html"><img src="images/umi-hydrogen4.jpg" width="960" height="540" alt="Gemini 4 Hydrogen が作った「深海」の 1 場面" loading="lazy"><span class="cap"><span class="name">Gemini 4 Hydrogen</span></span></a>
     <a class="card" href="umi-sonnet56.html"><img src="images/umi-sonnet56.jpg" width="960" height="540" alt="Claude Sonnet 5.6 が作った「深海」の 1 場面" loading="lazy"><span class="cap"><span class="name">Claude Sonnet 5.6</span><span class="note">3 秒ごろに、ライトが速く点滅します。光の点滅が苦手な方は開かないでください</span></span></a>
   </div>
+  <!-- home-pc -->
+  <h2 id="home-pc" style="margin-top:56px;font-size:1.6rem">家の PC で動く AI (20 作品)</h2>
+  <p class="lead">上と同じ文を、家の PC に入れた 5 つの AI に 1 回ずつ渡しました。GPU のメモリはどれも 16GB です。どの AI も、重みの一部はメインメモリにも置いています。PC のメモリは、gpt-oss の 1 台が 32GB、ほかの 4 台が 64GB です。並びは順位ではありません。</p>
+  <h2>春の SL (家の PC)</h2>
+  <div class="grid">
+    <a class="card" href="sl-qwen4.html"><img src="images/sl-qwen4.jpg" width="960" height="540" alt="Qwen4 35B-A3B が作った「春の SL」の 1 場面" loading="lazy"><span class="cap"><span class="name">Qwen4 35B-A3B</span></span></a>
+    <a class="card" href="sl-gemma4.html"><img src="images/sl-gemma4.jpg" width="960" height="540" alt="Gemma 4 26B-A4B が作った「春の SL」の 1 場面" loading="lazy"><span class="cap"><span class="name">Gemma 4 26B-A4B</span></span></a>
+    <a class="card" href="sl-inkling2.html"><img src="images/sl-inkling2.jpg" width="960" height="540" alt="Inkling-2-Mini が作った「春の SL」の 1 場面" loading="lazy"><span class="cap"><span class="name">Inkling-2-Mini</span></span></a>
+    <a class="card" href="sl-gptoss.html"><img src="images/sl-gptoss.jpg" width="960" height="540" alt="gpt-oss 20B が作った「春の SL」の 1 場面" loading="lazy"><span class="cap"><span class="name">gpt-oss 20B</span></span></a>
+    <a class="card" href="sl-muse15.html"><img src="images/sl-muse15.jpg" width="960" height="540" alt="Muse Glimmer 1.5 30B が作った「春の SL」の 1 場面" loading="lazy"><span class="cap"><span class="name">Muse Glimmer 1.5 30B</span></span></a>
+  </div>
+  <h2>空中都市 (家の PC)</h2>
+  <div class="grid">
+    <a class="card" href="sky-qwen4.html"><img src="images/sky-qwen4.jpg" width="960" height="540" alt="Qwen4 35B-A3B が作った「空中都市」の 1 場面" loading="lazy"><span class="cap"><span class="name">Qwen4 35B-A3B</span></span></a>
+    <a class="card" href="sky-gemma4.html"><img src="images/sky-gemma4.jpg" width="960" height="540" alt="Gemma 4 26B-A4B が作った「空中都市」の 1 場面" loading="lazy"><span class="cap"><span class="name">Gemma 4 26B-A4B</span><span class="note">40 秒から 45 秒まで、画面が真っ暗です</span></span></a>
+    <a class="card" href="sky-inkling2.html"><img src="images/sky-inkling2.jpg" width="960" height="540" alt="Inkling-2-Mini が作った「空中都市」の 1 場面" loading="lazy"><span class="cap"><span class="name">Inkling-2-Mini</span></span></a>
+    <a class="card" href="sky-gptoss.html"><img src="images/sky-gptoss.jpg" width="960" height="540" alt="gpt-oss 20B が作った「空中都市」の 1 場面" loading="lazy"><span class="cap"><span class="name">gpt-oss 20B</span></span></a>
+    <a class="card" href="sky-muse15.html"><img src="images/sky-muse15.jpg" width="960" height="540" alt="Muse Glimmer 1.5 30B が作った「空中都市」の 1 場面" loading="lazy"><span class="cap"><span class="name">Muse Glimmer 1.5 30B</span><span class="note">30 秒ごろに、暗い画面が一瞬だけ明るくなります</span></span></a>
+  </div>
+  <h2>滝の達人 (家の PC)</h2>
+  <div class="grid">
+    <a class="card" href="taki-qwen4.html"><img src="images/taki-qwen4.jpg" width="960" height="540" alt="Qwen4 35B-A3B が作った「滝の達人」の 1 場面" loading="lazy"><span class="cap"><span class="name">Qwen4 35B-A3B</span><span class="note">33 秒ごろに、明るさが速く変わります。光の点滅が苦手な方は開かないでください</span></span></a>
+    <a class="card" href="taki-gemma4.html"><img src="images/taki-gemma4.jpg" width="960" height="540" alt="Gemma 4 26B-A4B が作った「滝の達人」の 1 場面" loading="lazy"><span class="cap"><span class="name">Gemma 4 26B-A4B</span><span class="note">ほとんど真っ暗な作品です。直しを 2 回頼んだ後の物です</span></span></a>
+    <a class="card" href="taki-inkling2.html"><img src="images/taki-inkling2.jpg" width="960" height="540" alt="Inkling-2-Mini が作った「滝の達人」の 1 場面" loading="lazy"><span class="cap"><span class="name">Inkling-2-Mini</span></span></a>
+    <a class="card" href="taki-gptoss.html"><img src="images/taki-gptoss.jpg" width="960" height="540" alt="gpt-oss 20B が作った「滝の達人」の 1 場面" loading="lazy"><span class="cap"><span class="name">gpt-oss 20B</span></span></a>
+    <a class="card" href="taki-muse15.html"><img src="images/taki-muse15.jpg" width="960" height="540" alt="Muse Glimmer 1.5 30B が作った「滝の達人」の 1 場面" loading="lazy"><span class="cap"><span class="name">Muse Glimmer 1.5 30B</span></span></a>
+  </div>
+  <h2>深海 (家の PC)</h2>
+  <div class="grid">
+    <a class="card" href="umi-qwen4.html"><img src="images/umi-qwen4.jpg" width="960" height="540" alt="Qwen4 35B-A3B が作った「深海」の 1 場面" loading="lazy"><span class="cap"><span class="name">Qwen4 35B-A3B</span><span class="note">33 秒から 39 秒ごろに、明るさが速く変わります。光の点滅が苦手な方は開かないでください</span></span></a>
+    <a class="card" href="umi-gemma4.html"><img src="images/umi-gemma4.jpg" width="960" height="540" alt="Gemma 4 26B-A4B が作った「深海」の 1 場面" loading="lazy"><span class="cap"><span class="name">Gemma 4 26B-A4B</span><span class="note">初めの 40 秒は、ほとんど真っ暗です。その後、急に明るくなります。直しを 2 回頼んだ後の物で、点検には通っていません</span></span></a>
+    <a class="card" href="umi-inkling2.html"><img src="images/umi-inkling2.jpg" width="960" height="540" alt="Inkling-2-Mini が作った「深海」の 1 場面" loading="lazy"><span class="cap"><span class="name">Inkling-2-Mini</span></span></a>
+    <a class="card" href="umi-gptoss.html"><img src="images/umi-gptoss.jpg" width="960" height="540" alt="gpt-oss 20B が作った「深海」の 1 場面" loading="lazy"><span class="cap"><span class="name">gpt-oss 20B</span><span class="note">ほとんど真っ暗な作品です</span></span></a>
+    <a class="card" href="umi-muse15.html"><img src="images/umi-muse15.jpg" width="960" height="540" alt="Muse Glimmer 1.5 30B が作った「深海」の 1 場面" loading="lazy"><span class="cap"><span class="name">Muse Glimmer 1.5 30B</span><span class="note">29 秒から 36 秒ごろに、明るさが速く変わります。光の点滅が苦手な方は開かないでください</span></span></a>
+  </div>
   <footer>
     <p>グラボを使う 3D のページです。録画は RTX 5090 の PC で行いました。スマホやノート PC での動きは確かめていません。</p>
-    <p><a href="https://youtu.be/UEv1tSTYU3o">動画: 全 28 作品を 1 本で</a> ・ <a href="https://youtu.be/PfBgucIiw5U">動画: 春の SL</a> ・ <a href="https://youtu.be/eN4oFX3t72I">動画: 空中都市</a> ・ <a href="https://youtu.be/jcpqxAU1_S4">動画: 滝の達人</a> ・ <a href="https://youtu.be/G5VHKREqwHc">動画: 深海</a> ・ <a href="https://github.com/satsuki-c6s/ai-3d-films">コードと渡した文 (GitHub)</a> ・ さつきのOSS研究室</p>
+    <p><a href="https://youtu.be/UEv1tSTYU3o">動画: 全 28 作品を 1 本で</a> ・ <a href="https://youtu.be/PfBgucIiw5U">動画: 春の SL</a> ・ <a href="https://youtu.be/eN4oFX3t72I">動画: 空中都市</a> ・ <a href="https://youtu.be/jcpqxAU1_S4">動画: 滝の達人</a> ・ <a href="https://youtu.be/G5VHKREqwHc">動画: 深海</a> ・ <a href="https://youtu.be/00G9-NWF4CA">動画: 家の PC で動く AI</a> ・ <a href="https://github.com/satsuki-c6s/ai-3d-films">コードと渡した文 (GitHub)</a> ・ さつきのOSS研究室</p>
   </footer>
 </div>
 </body>

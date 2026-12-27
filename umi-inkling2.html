@@ -1,0 +1,525 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title></title>
+<style>
+  html, body { margin:0; padding:0; width:100%; height:100%; overflow:hidden; background:#000; }
+  canvas { display:block; }
+  .bar { position:fixed; left:0; right:0; height:9%; background:#000; z-index:10; pointer-events:none; }
+  .bar.top { top:0; } .bar.bottom { bottom:0; }
+  .vignette { position:fixed; inset:0; z-index:5; pointer-events:none;
+    background: radial-gradient(ellipse at 50% 46%, rgba(0,0,0,0) 50%, rgba(0,0,0,0.62) 100%); }
+</style>
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
+  }
+}
+</script>
+</head>
+<body>
+<div class="vignette"></div>
+<div class="bar top"></div>
+<div class="bar bottom"></div>
+<script type="module">
+import * as THREE from 'three';
+import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
+
+/* ---------- helpers ---------- */
+const TAU = Math.PI * 2;
+const LOOP_SECONDS = 50;
+function ss(a, b, x) {
+  x = (x - a) / (b - a);
+  x = x < 0 ? 0 : x > 1 ? 1 : x;
+  return x * x * (3 - 2 * x);
+}
+function mulberry32(a) {
+  return function () {
+    a |= 0; a = a + 0x6D2B79F5 | 0;
+    let t = Math.imul(a ^ a >>> 15, 1 | a);
+    t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t;
+    return ((t ^ t >>> 14) >>> 0) / 4294967296;
+  };
+}
+const rand = mulberry32(20240601);
+const randRange = (a, b) => a + rand() * (b - a);
+
+function makeGlowTexture() {
+  const c = document.createElement('canvas');
+  c.width = c.height = 256;
+  const g = c.getContext('2d');
+  const grd = g.createRadialGradient(128, 128, 0, 128, 128, 128);
+  grd.addColorStop(0, 'rgba(255,255,255,1)');
+  grd.addColorStop(0.22, 'rgba(255,255,255,0.55)');
+  grd.addColorStop(0.55, 'rgba(255,255,255,0.14)');
+  grd.addColorStop(1, 'rgba(255,255,255,0)');
+  g.fillStyle = grd;
+  g.fillRect(0, 0, 256, 256);
+  return new THREE.CanvasTexture(c);
+}
+const glowTexture = makeGlowTexture();
+
+/* ---------- renderer / scene ---------- */
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.75));
+renderer.setSize(window.innerWidth, window.innerHeight);
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.2;
+document.body.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x020815);
+scene.fog = new THREE.FogExp2(0x020815, 0.0145);
+
+const camera = new THREE.PerspectiveCamera(40, window.innerWidth / window.innerHeight, 0.1, 260);
+
+/* ---------- lights ---------- */
+scene.add(new THREE.AmbientLight(0x24344d, 0.55));
+scene.add(new THREE.HemisphereLight(0x1c3a55, 0x05070d, 0.6));
+const fill = new THREE.DirectionalLight(0x28425c, 0.75);
+fill.position.set(6, 14, 22);
+scene.add(fill);
+const rim = new THREE.DirectionalLight(0x9fc8ff, 2.2);
+rim.position.set(0, 16, -95);
+rim.target.position.set(0, 5, -40);
+scene.add(rim); scene.add(rim.target);
+
+/* ---------- seabed ---------- */
+function floorHeight(x, z) {
+  return Math.sin(x * 0.18) * Math.cos(z * 0.21) * 1.5 +
+         Math.sin(x * 0.05 + 2.0) * 2.2 +
+         Math.sin(z * 0.07 + 1.0) * 1.4;
+}
+{
+  const geo = new THREE.PlaneGeometry(240, 240, 56, 56);
+  geo.rotateX(-Math.PI / 2);
+  const pos = geo.attributes.position;
+  for (let i = 0; i < pos.count; i++) {
+    pos.setY(i, floorHeight(pos.getX(i), pos.getZ(i)));
+  }
+  geo.computeVertexNormals();
+  const mat = new THREE.MeshStandardMaterial({ color: 0x0b1522, roughness: 1, metalness: 0, flatShading: true });
+  const floor = new THREE.Mesh(geo, mat);
+  floor.position.y = -4.4;
+  scene.add(floor);
+}
+
+/* rocks */
+{
+  const rockGeo = new THREE.IcosahedronGeometry(1, 1);
+  const rockMat = new THREE.MeshStandardMaterial({ color: 0x0a1322, roughness: 0.95, flatShading: true });
+  for (let i = 0; i < 10; i++) {
+    const r = randRange(0.7, 2.6);
+    const x = randRange(-22, 20);
+    const z = randRange(-34, 10);
+    const rock = new THREE.Mesh(rockGeo, rockMat);
+    rock.scale.set(r, r * randRange(0.6, 0.95), r * randRange(0.7, 1.1));
+    rock.position.set(x, floorHeight(x, z) - 4.4 + r * 0.32, z);
+    rock.rotation.set(rand() * TAU, rand() * TAU, rand() * TAU);
+    scene.add(rock);
+  }
+  const fg = new THREE.Mesh(rockGeo, rockMat);
+  fg.scale.set(3.6, 2.6, 3.2);
+  fg.position.set(11.5, -2.4, 6.5);
+  fg.rotation.y = 1.2;
+  scene.add(fg);
+}
+
+/* bioluminescent plants */
+const plants = [];
+{
+  const stalkGeo = new THREE.CylinderGeometry(0.035, 0.08, 1, 6);
+  stalkGeo.translate(0, 0.5, 0);
+  const tipGeo = new THREE.SphereGeometry(0.09, 8, 6);
+  const tipColors = [0x53f2d0, 0x6ee7a5, 0x6fd3ff];
+  for (let i = 0; i < 12; i++) {
+    const x = randRange(-16, 14);
+    const z = randRange(-28, 6);
+    const h = randRange(0.7, 1.5);
+    const g = new THREE.Group();
+    g.position.set(x, floorHeight(x, z) - 4.4, z);
+    const c = tipColors[i % tipColors.length];
+    const stalk = new THREE.Mesh(stalkGeo, new THREE.MeshStandardMaterial({ color: 0x0c1a18, roughness: 0.9 }));
+    stalk.scale.y = h;
+    const tip = new THREE.Mesh(tipGeo, new THREE.MeshStandardMaterial({
+      color: 0x08110f, emissive: c, emissiveIntensity: 2.6, roughness: 0.4
+    }));
+    tip.position.y = h;
+    g.add(stalk); g.add(tip);
+    scene.add(g);
+    plants.push({ group: g, phase: rand() * TAU });
+  }
+}
+
+/* ---------- giant (sleeping behemoth) ---------- */
+const giant = new THREE.Group();
+giant.position.set(0, 5.5, -58);
+scene.add(giant);
+
+const giantMat = new THREE.MeshStandardMaterial({
+  color: 0x101c2c, roughness: 0.88, metalness: 0.16,
+  emissive: 0x0a1a2e, emissiveIntensity: 0.4
+});
+
+const bodyGeo = new THREE.SphereGeometry(1, 28, 20);
+const body = new THREE.Mesh(bodyGeo, giantMat);
+body.scale.set(6.5, 2.8, 4.2);
+giant.add(body);
+
+const head = new THREE.Mesh(bodyGeo, giantMat);
+head.scale.set(3.0, 1.9, 2.4);
+head.position.set(0, 1.5, 2.3);
+giant.add(head);
+
+const tailGeo = new THREE.CylinderGeometry(1.9, 0.35, 9, 12);
+tailGeo.rotateX(Math.PI / 2);
+const tail = new THREE.Mesh(tailGeo, giantMat);
+tail.position.set(0, 0.2, -8.7);
+giant.add(tail);
+
+const finGeo = new THREE.SphereGeometry(1, 14, 8);
+const finL = new THREE.Mesh(finGeo, giantMat);
+finL.scale.set(6.4, 0.34, 2.9);
+finL.position.set(-6.4, -0.6, 0.5);
+finL.rotation.z = 0.28;
+giant.add(finL);
+const finR = new THREE.Mesh(finGeo, giantMat);
+finR.scale.set(6.4, 0.34, 2.9);
+finR.position.set(6.4, -0.6, 0.5);
+finR.rotation.z = -0.28;
+giant.add(finR);
+
+/* eyes */
+function makeEye(side) {
+  const eyeGroup = new THREE.Group();
+  eyeGroup.position.set(side * 1.9, 0.9, 3.85);
+  const iris = new THREE.Mesh(
+    new THREE.SphereGeometry(1.0, 22, 18),
+    new THREE.MeshBasicMaterial({ color: 0xffd98a, fog: false })
+  );
+  const core = new THREE.Mesh(
+    new THREE.SphereGeometry(0.44, 14, 10),
+    new THREE.MeshBasicMaterial({ color: 0xfff6de, fog: false })
+  );
+  core.position.z = 0.6;
+  eyeGroup.add(iris); eyeGroup.add(core);
+  eyeGroup.scale.set(1, 0.06, 1);
+  giant.add(eyeGroup);
+
+  const halo = new THREE.Mesh(
+    new THREE.PlaneGeometry(1, 1),
+    new THREE.MeshBasicMaterial({
+      map: glowTexture, color: 0xffc978, transparent: true, opacity: 0,
+      depthWrite: false, blending: THREE.AdditiveBlending, fog: false
+    })
+  );
+  halo.position.set(side * 1.9, 0.9, 4.85);
+  halo.scale.setScalar(6);
+  giant.add(halo);
+  return { eyeGroup, halo };
+}
+const eyeL = makeEye(-1);
+const eyeR = makeEye(1);
+
+const eyeLight = new THREE.PointLight(0xffd27a, 0, 120, 1.5);
+eyeLight.position.set(0, 1.0, 5.2);
+giant.add(eyeLight);
+
+/* backdrop halo behind giant */
+{
+  const halo = new THREE.Mesh(
+    new THREE.PlaneGeometry(105, 60),
+    new THREE.MeshBasicMaterial({
+      map: glowTexture, color: 0x1c4258, transparent: true, opacity: 0.42,
+      depthWrite: false, blending: THREE.AdditiveBlending, fog: false
+    })
+  );
+  halo.position.set(0, 7, -82);
+  scene.add(halo);
+  giant.userData.haloBg = halo;
+}
+const giantHaloBg = giant.userData.haloBg;
+
+/* ---------- submarine ---------- */
+const sub = new THREE.Group();
+scene.add(sub);
+
+const hullMat = new THREE.MeshStandardMaterial({ color: 0x2e3844, metalness: 0.68, roughness: 0.38 });
+const hullGeo = new THREE.CapsuleGeometry(0.55, 2.5, 8, 16);
+hullGeo.rotateX(Math.PI / 2);
+const hull = new THREE.Mesh(hullGeo, hullMat);
+sub.add(hull);
+
+const tower = new THREE.Mesh(new THREE.BoxGeometry(0.5, 0.42, 1.05), hullMat);
+tower.position.set(0, 0.62, -0.05);
+sub.add(tower);
+
+const scope = new THREE.Mesh(new THREE.CylinderGeometry(0.05, 0.05, 0.4, 8), hullMat);
+scope.position.set(0, 0.98, -0.28);
+sub.add(scope);
+
+const tailGeoSub = new THREE.CylinderGeometry(0.26, 0.4, 0.55, 12);
+tailGeoSub.rotateX(Math.PI / 2);
+const tailSub = new THREE.Mesh(tailGeoSub, hullMat);
+tailSub.position.set(0, 0, -1.45);
+sub.add(tailSub);
+
+const prop = new THREE.Group();
+prop.position.set(0, 0, -1.78);
+const bladeMat = new THREE.MeshStandardMaterial({ color: 0x8d99a8, metalness: 0.8, roughness: 0.3 });
+const bladeGeo = new THREE.BoxGeometry(0.06, 0.85, 0.16);
+const blade1 = new THREE.Mesh(bladeGeo, bladeMat);
+const blade2 = new THREE.Mesh(bladeGeo, bladeMat);
+blade2.rotation.z = Math.PI / 2;
+prop.add(blade1); prop.add(blade2);
+sub.add(prop);
+
+const noseLamp = new THREE.Mesh(
+  new THREE.SphereGeometry(0.16, 12, 10),
+  new THREE.MeshBasicMaterial({ color: 0xfff4d6, fog: false })
+);
+noseLamp.position.set(0, 0, 1.42);
+sub.add(noseLamp);
+
+/* portholes */
+const portMat = new THREE.MeshBasicMaterial({ color: 0xffd9a0, fog: false });
+const portGeo = new THREE.SphereGeometry(0.075, 10, 8);
+for (const zz of [-0.55, 0.05, 0.62]) {
+  for (const side of [-1, 1]) {
+    const p = new THREE.Mesh(portGeo, portMat);
+    p.position.set(side * 0.5, 0.02, zz);
+    sub.add(p);
+  }
+}
+
+const beacon = new THREE.Mesh(
+  new THREE.SphereGeometry(0.08, 10, 8),
+  new THREE.MeshBasicMaterial({ color: 0xff5544, fog: false })
+);
+beacon.position.set(0, 0.9, 0.25);
+sub.add(beacon);
+
+/* light beam (visual) */
+function beamCone(radius, length, opacity) {
+  const geo = new THREE.ConeGeometry(radius, length, 28, 1, true);
+  geo.rotateX(-Math.PI / 2); /* apex -> -Z, base -> +Z */
+  const mat = new THREE.MeshBasicMaterial({
+    color: 0xfff3c4, transparent: true, opacity: opacity,
+    depthWrite: false, blending: THREE.AdditiveBlending, side: THREE.DoubleSide, fog: false
+  });
+  const mesh = new THREE.Mesh(geo, mat);
+  mesh.position.set(0, 0, 1.45 + length / 2);
+  return mesh;
+}
+const beamOuter = beamCone(10.5, 56, 0.05);
+const beamInner = beamCone(4.6, 56, 0.075);
+sub.add(beamOuter); sub.add(beamInner);
+
+/* real spotlight */
+const spotLight = new THREE.SpotLight(0xffe2a8, 520, 150, 0.24, 0.55, 1.35);
+spotLight.position.set(0, 0, 1.45);
+const spotTarget = new THREE.Object3D();
+spotTarget.position.set(0, 1.7, 50);
+sub.add(spotTarget);
+spotLight.target = spotTarget;
+sub.add(spotLight);
+
+const subGlow = new THREE.PointLight(0x86d6ff, 16, 30, 1.8);
+subGlow.position.set(0, 0.4, 1.0);
+sub.add(subGlow);
+
+/* ---------- glowing creatures ---------- */
+const creatures = [];
+{
+  const palette = [0x53f2d0, 0x7ee0ff, 0xc79bff, 0xffc46b, 0x8affa8];
+  const domeGeo = new THREE.SphereGeometry(0.5, 18, 12, 0, TAU, 0, Math.PI * 0.55);
+  const coreGeo = new THREE.SphereGeometry(0.17, 10, 8);
+  const tentGeo = new THREE.CylinderGeometry(0.02, 0.012, 1.0, 5);
+  tentGeo.translate(0, -0.5, 0);
+
+  for (let i = 0; i < 14; i++) {
+    const color = palette[i % palette.length];
+    const group = new THREE.Group();
+    const base = new THREE.Vector3(randRange(-9, 6), randRange(0.5, 6.5), randRange(-44, -2));
+    group.position.copy(base);
+
+    const inner = new THREE.Group();
+    const domeMat = new THREE.MeshStandardMaterial({
+      color: 0x0a141f, emissive: color, emissiveIntensity: 1.8,
+      transparent: true, opacity: 0.8, roughness: 0.35, side: THREE.DoubleSide
+    });
+    const dome = new THREE.Mesh(domeGeo, domeMat);
+    const core = new THREE.Mesh(coreGeo, new THREE.MeshBasicMaterial({ color: 0xffffff, fog: false }));
+    core.position.y = 0.1;
+    inner.add(dome); inner.add(core);
+
+    const tentMat = new THREE.MeshStandardMaterial({ color: 0x08131a, emissive: color, emissiveIntensity: 1.1, roughness: 0.5 });
+    const tentacles = [];
+    const tentBaseX = [], tentBaseZ = [];
+    for (let j = 0; j < 6; j++) {
+      const a = (j / 6) * TAU;
+      const tent = new THREE.Mesh(tentGeo, tentMat);
+      tent.position.set(Math.cos(a) * 0.16, 0, Math.sin(a) * 0.16);
+      tent.rotation.x = Math.cos(a) * 0.22;
+      tent.rotation.z = Math.sin(a) * 0.22;
+      tentBaseX.push(tent.rotation.x);
+      tentBaseZ.push(tent.rotation.z);
+      inner.add(tent);
+      tentacles.push(tent);
+    }
+
+    group.add(inner);
+    scene.add(group);
+
+    const outX = (base.x >= 0 ? 1 : -1) * (1.3 + (i % 5) * 0.4);
+    const up = 2.6 + (i % 4) * 0.6;
+    creatures.push({
+      group, inner, domeMat, tentacles, tentBaseX, tentBaseZ,
+      base, phase: rand() * TAU, outX, up
+    });
+  }
+}
+
+/* ---------- marine snow ---------- */
+const SNOW_COUNT = 700;
+const snowGeo = new THREE.BufferGeometry();
+const snowPos = new Float32Array(SNOW_COUNT * 3);
+const snowBaseX = new Float32Array(SNOW_COUNT);
+const snowBaseY = new Float32Array(SNOW_COUNT);
+const snowBaseZ = new Float32Array(SNOW_COUNT);
+const snowSpeed = new Float32Array(SNOW_COUNT);
+for (let i = 0; i < SNOW_COUNT; i++) {
+  snowBaseX[i] = randRange(-50, 50);
+  snowBaseY[i] = randRange(-8, 28);
+  snowBaseZ[i] = randRange(-85, 25);
+  snowSpeed[i] = randRange(0.5, 1.6);
+}
+snowGeo.setAttribute('position', new THREE.BufferAttribute(snowPos, 3));
+const snow = new THREE.Points(snowGeo, new THREE.PointsMaterial({
+  color: 0xa8c4d8, size: 0.14, transparent: true, opacity: 0.7,
+  sizeAttenuation: true, depthWrite: false
+}));
+scene.add(snow);
+
+/* ---------- camera rig ---------- */
+const camPos = new THREE.Vector3();
+const camTarget = new THREE.Vector3();
+
+/* ---------- post-processing ---------- */
+const composer = new EffectComposer(renderer);
+composer.addPass(new RenderPass(scene, camera));
+const bloom = new UnrealBloomPass(new THREE.Vector2(window.innerWidth, window.innerHeight), 1.0, 0.55, 0.28);
+composer.addPass(bloom);
+composer.addPass(new OutputPass());
+
+/* ---------- resize ---------- */
+function onResize() {
+  const w = window.innerWidth, h = window.innerHeight;
+  camera.aspect = w / h;
+  camera.updateProjectionMatrix();
+  renderer.setSize(w, h);
+  composer.setSize(w, h);
+}
+window.addEventListener('resize', onResize);
+onResize();
+
+/* ---------- animation ---------- */
+const giantAim = new THREE.Vector3();
+
+function animate(now) {
+  requestAnimationFrame(animate);
+  const sec = now / 1000;
+  const t = ((sec % LOOP_SECONDS) / LOOP_SECONDS);
+  const w = TAU * t;
+
+  const eyes = ss(0.52, 0.64, t) * (1 - ss(0.80, 0.93, t));
+  const stir = ss(0.42, 0.60, t) * (1 - ss(0.84, 0.96, t));
+  const scatter = ss(0.50, 0.66, t) * (1 - ss(0.78, 0.94, t));
+  const awak = ss(0.46, 0.66, t) * (1 - ss(0.84, 0.96, t));
+
+  /* submarine */
+  sub.position.x = -3.6 + Math.sin(w * 2) * 0.3;
+  sub.position.y = 1.6 + Math.sin(w * 4 + 0.7) * 0.16;
+  sub.position.z = 1.5 + Math.cos(w * 2) * 0.2;
+  giantAim.set(Math.sin(w * 3) * 4, 6.2 + Math.sin(w * 2 + 2) * 1.5, -58);
+  sub.lookAt(giantAim);
+  sub.rotateZ(Math.sin(w * 3) * 0.04);
+  prop.rotation.z = (w * 180) % TAU;
+  beacon.scale.setScalar(0.6 + 0.7 * Math.max(0, Math.sin(w * 6)));
+
+  const beamFlicker = 0.85 + 0.15 * Math.sin(w * 25);
+  beamOuter.material.opacity = (0.05 + 0.045 * eyes) * beamFlicker;
+  beamInner.material.opacity = (0.075 + 0.06 * eyes) * beamFlicker;
+  spotLight.intensity = (520 + 230 * eyes) * (0.92 + 0.08 * Math.sin(w * 17 + 1));
+
+  /* giant */
+  giant.rotation.x = -0.11 * stir + Math.sin(w * 2 + 0.6) * 0.02;
+  giant.position.y = 5.5 + 0.8 * stir + Math.sin(w * 2 + 1.3) * 0.18;
+  finL.rotation.z = 0.28 - 0.5 * stir + Math.sin(w * 2) * 0.05;
+  finR.rotation.z = -0.28 + 0.5 * stir - Math.sin(w * 2) * 0.05;
+
+  const eyeOpen = 0.06 + 0.94 * eyes;
+  eyeL.eyeGroup.scale.set(1 + 0.18 * eyes, eyeOpen, 1);
+  eyeR.eyeGroup.scale.set(1 + 0.18 * eyes, eyeOpen, 1);
+  const haloOp = eyes * (0.5 + 0.2 * Math.sin(w * 13));
+  eyeL.halo.material.opacity = haloOp;
+  eyeR.halo.material.opacity = haloOp;
+  eyeL.halo.scale.setScalar(6 + 2.5 * eyes);
+  eyeR.halo.scale.setScalar(6 + 2.5 * eyes);
+  eyeLight.intensity = 380 * eyes;
+  giantHaloBg.material.opacity = 0.4 + 0.35 * stir + 0.1 * Math.sin(w * 2);
+
+  /* creatures */
+  for (const c of creatures) {
+    const pulse = 0.5 + 0.5 * Math.sin(w * 5 + c.phase * 3.1);
+    const squash = Math.sin(w * 5 + c.phase * 3.1);
+    c.inner.scale.set(1 + 0.28 * squash, 1 - 0.22 * squash, 1 + 0.28 * squash);
+    c.domeMat.emissiveIntensity = 1.3 + 1.6 * pulse + 2.0 * eyes;
+    c.group.position.x = c.base.x + c.outX * scatter + Math.sin(w * 2 + c.phase) * 0.5;
+    c.group.position.y = c.base.y + c.up * scatter + Math.sin(w * 3 + c.phase) * 0.4;
+    c.group.position.z = c.base.z + 1.6 * scatter + Math.cos(w * 2 + c.phase) * 0.3;
+    c.group.rotation.y = Math.sin(w * 2 + c.phase * 1.3) * 0.35;
+    for (let j = 0; j < c.tentacles.length; j++) {
+      c.tentacles[j].rotation.z = c.tentBaseZ[j] + Math.sin(w * 7 + c.phase + j * 1.3) * 0.25;
+      c.tentacles[j].rotation.x = c.tentBaseX[j] + Math.cos(w * 6.3 + c.phase + j) * 0.2;
+    }
+  }
+
+  /* marine snow (continuous drift) */
+  const arr = snowGeo.attributes.position.array;
+  for (let i = 0; i < SNOW_COUNT; i++) {
+    const fall = snowBaseY[i] - sec * snowSpeed[i];
+    const y = ((fall % 36) + 36) % 36 - 8;
+    arr[i * 3] = snowBaseX[i] + Math.sin(sec * 0.5 + i) * 0.6;
+    arr[i * 3 + 1] = y;
+    arr[i * 3 + 2] = snowBaseZ[i];
+  }
+  snowGeo.attributes.position.needsUpdate = true;
+
+  /* plants */
+  for (const p of plants) {
+    p.group.rotation.x = Math.sin(w * 3 + p.phase) * 0.16;
+  }
+
+  /* camera */
+  const dolly = 1 - 0.14 * awak;
+  camTarget.set(0, 5.0 + Math.sin(w * 2 + 1) * 0.3, -45);
+  camPos.set(7.5 + Math.sin(w) * 2.4, 3.4 + Math.sin(w * 2 + 0.9) * 0.55, 11.5 + Math.cos(w) * 1.8);
+  camPos.sub(camTarget).multiplyScalar(dolly).add(camTarget);
+  camera.position.copy(camPos);
+  camera.lookAt(camTarget);
+  camera.rotation.z += Math.sin(w) * 0.02;
+
+  composer.render();
+}
+requestAnimationFrame(animate);
+</script>
+</body>
+</html>

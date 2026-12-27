@@ -1,0 +1,1352 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+  html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:#000}
+  canvas{display:block}
+</style>
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
+  }
+}
+</script>
+</head>
+<body>
+<script type="module">
+import * as THREE from 'three';
+import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
+
+/* ==================================================================
+   0. 小道具
+   ================================================================== */
+const LOOP = 50.0;
+const TAU = Math.PI * 2;
+const clamp = (v,a,b)=> v<a?a:(v>b?b:v);
+const lerp  = (a,b,t)=> a+(b-a)*t;
+const sstep = (e0,e1,x)=>{ const t = clamp((x-e0)/((e1-e0)||1e-6),0,1); return t*t*(3-2*t); };
+
+function mulberry32(s){
+  let a = s>>>0;
+  return function(){
+    a = (a + 0x6D2B79F5)|0;
+    let t = Math.imul(a ^ (a>>>15), 1|a);
+    t = (t + Math.imul(t ^ (t>>>7), 61|t)) ^ t;
+    return ((t ^ (t>>>14))>>>0)/4294967296;
+  };
+}
+const rnd = mulberry32(0x5EED71);
+const rr  = (a,b)=> a + (b-a)*rnd();
+
+function hash2i(xi,yi){
+  let h = Math.imul(xi|0, 374761393) ^ Math.imul(yi|0, 668265263);
+  h = Math.imul(h ^ (h>>>13), 1274126177);
+  h ^= h>>>16;
+  return (h>>>0)/4294967296;
+}
+function vnoise(x,y){
+  const xi = Math.floor(x), yi = Math.floor(y);
+  const xf = x-xi, yf = y-yi;
+  const u = xf*xf*(3-2*xf), v = yf*yf*(3-2*yf);
+  const a = hash2i(xi,yi), b = hash2i(xi+1,yi), c = hash2i(xi,yi+1), d = hash2i(xi+1,yi+1);
+  return lerp(lerp(a,b,u), lerp(c,d,u), v);
+}
+function fbm(x,y,oct){
+  let s=0,a=0.5,n=0;
+  for(let i=0;i<oct;i++){ s += a*vnoise(x,y); n+=a; x = x*2.03+11.7; y = y*2.03-5.3; a*=0.5; }
+  return s/n;
+}
+function vnoiseT(x,y,per,seed){
+  const xi = Math.floor(x), yi = Math.floor(y);
+  const xf = x-xi, yf = y-yi;
+  const u = xf*xf*(3-2*xf), v = yf*yf*(3-2*yf);
+  const w = n => ((n % per) + per) % per;
+  const H = (a,b)=> hash2i(w(a)+seed*131, w(b)-seed*57);
+  const a = H(xi,yi), b = H(xi+1,yi), c = H(xi,yi+1), d = H(xi+1,yi+1);
+  return lerp(lerp(a,b,u), lerp(c,d,u), v);
+}
+
+/* 海底の高さ（地形・岩の配置で共用） */
+function terrainH(x,z){
+  const deep = sstep(-20,-110,z);
+  let h = (fbm(x*0.0068+13.7, z*0.0068+4.2, 5)-0.5)*20
+        + (fbm(x*0.028+51.0, z*0.028+7.3, 3)-0.5)*5;
+  h = lerp(h, h*0.34-3.0, deep);
+  return h;
+}
+
+/* シーブル（法線）テクスチャをすべてコード生成 */
+function makeNormalTex(size, freq, seed, strength){
+  const h = new Float32Array(size*size);
+  const per = Math.max(2, Math.round(freq));
+  for(let y=0;y<size;y++){
+    for(let x=0;x<size;x++){
+      let s=0,a=0.5,n=0,f=1;
+      for(let o=0;o<5;o++){
+        s += a*vnoiseT(x/size*per*f, y/size*per*f, per*f, seed+o*17);
+        n += a; a*=0.5; f*=2;
+      }
+      h[y*size+x] = s/n;
+    }
+  }
+  const data = new Uint8Array(size*size*4);
+  for(let y=0;y<size;y++){
+    for(let x=0;x<size;x++){
+      const i = y*size+x;
+      const xm = (x-1+size)%size, xp = (x+1)%size;
+      const ym = (y-1+size)%size, yp = (y+1)%size;
+      const dx = (h[y*size+xp]-h[y*size+xm])*strength;
+      const dy = (h[yp*size+x]-h[ym*size+x])*strength;
+      let nx=-dx, ny=-dy, nz=1;
+      const l = Math.sqrt(nx*nx+ny*ny+nz*nz);
+      nx/=l; ny/=l; nz/=l;
+      data[i*4  ] = (nx*0.5+0.5)*255;
+      data[i*4+1] = (ny*0.5+0.5)*255;
+      data[i*4+2] = (nz*0.5+0.5)*255;
+      data[i*4+3] = 255;
+    }
+  }
+  const tex = new THREE.DataTexture(data, size, size, THREE.RGBAFormat);
+  tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
+  tex.minFilter = THREE.LinearMipmapLinearFilter;
+  tex.magFilter = THREE.LinearFilter;
+  tex.generateMipmaps = true;
+  tex.needsUpdate = true;
+  return tex;
+}
+
+/* ==================================================================
+   1. レンダラ / シーン / カメラ
+   ================================================================== */
+const renderer = new THREE.WebGLRenderer({ antialias:true, powerPreference:'high-performance', stencil:false });
+const DPR = Math.min(window.devicePixelRatio || 1, 1.5);
+renderer.setPixelRatio(DPR);
+renderer.setSize(window.innerWidth, window.innerHeight);
+renderer.setClearColor(0x071e2e, 1);
+renderer.toneMapping = THREE.NoToneMapping;
+document.body.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+const FOG_D = 0.0055;
+scene.fog = new THREE.FogExp2(0x071e2e, FOG_D);
+
+const camera = new THREE.PerspectiveCamera(45, window.innerWidth/Math.max(1,window.innerHeight), 0.6, 2200);
+
+/* 共有 uniform */
+const U = {
+  time     : { value: 0 },
+  camPos   : { value: new THREE.Vector3() },
+  subPos   : { value: new THREE.Vector3() },
+  beamDir  : { value: new THREE.Vector3(0,0,1) },
+  fogD     : { value: FOG_D },
+  pointScale:{ value: 800 },
+  pulseR   : { value: -9999 },
+  pulseW   : { value: 12 },
+  pulsePow : { value: 0 },
+  wakeGlow : { value: 0 },
+  glowCol  : { value: new THREE.Color(0x49e6ff) }
+};
+
+/* 背景グラデーション（深度の上下差） */
+{
+  const sky = new THREE.Mesh(
+    new THREE.SphereGeometry(1000, 32, 20),
+    new THREE.ShaderMaterial({
+      side: THREE.BackSide, depthWrite:false, depthTest:false,
+      uniforms:{ uTop:{value:new THREE.Color(0x0d3550)}, uBot:{value:new THREE.Color(0x01060c)} },
+      vertexShader:`varying vec3 vP; void main(){ vP = position; gl_Position = projectionMatrix*modelViewMatrix*vec4(position,1.0); }`,
+      fragmentShader:`varying vec3 vP; uniform vec3 uTop; uniform vec3 uBot;
+        void main(){ float h = clamp(vP.y/1000.0*0.5+0.5,0.0,1.0);
+          gl_FragColor = vec4(mix(uBot,uTop,pow(h,2.2)),1.0); }`
+    })
+  );
+  sky.renderOrder = -1000; sky.frustumCulled = false;
+  scene.add(sky);
+}
+
+/* 照明（ほぼすべて潜水艇の灯り） */
+scene.add(new THREE.HemisphereLight(0x3f83b0, 0x08131f, 1.5));
+scene.add(new THREE.AmbientLight(0x14283c, 0.45));
+
+/* ==================================================================
+   2. 海底と岩
+   ================================================================== */
+const texGround = makeNormalTex(128, 22, 3, 3.2); texGround.repeat.set(46,46);
+const texSkin   = makeNormalTex(256, 26, 11, 2.6);
+const texSub    = makeNormalTex(128, 30, 23, 1.8); texSub.repeat.set(3,3);
+
+{
+  const g = new THREE.PlaneGeometry(1700, 1700, 168, 168);
+  g.rotateX(-Math.PI/2);
+  const p = g.attributes.position;
+  for(let i=0;i<p.count;i++) p.setY(i, terrainH(p.getX(i), p.getZ(i)));
+  p.needsUpdate = true;
+  g.computeVertexNormals();
+  const ground = new THREE.Mesh(g, new THREE.MeshStandardMaterial({
+    color:0x32404a, roughness:0.97, metalness:0.03,
+    normalMap:texGround, normalScale:new THREE.Vector2(1.5,1.5)
+  }));
+  ground.position.y = -37;
+  scene.add(ground);
+}
+
+/* 潜水艇の航路（先に作って岩を避ける） */
+const subCurve = new THREE.CatmullRomCurve3([
+  new THREE.Vector3(-95, 12, 98),
+  new THREE.Vector3(-70,  9, 76),
+  new THREE.Vector3(-46,  6, 55),
+  new THREE.Vector3(-24,  3, 36),
+  new THREE.Vector3( -4, -1, 18),
+  new THREE.Vector3(  9, -3,  4),
+  new THREE.Vector3( 16, -6, -8),
+  new THREE.Vector3( 19, -8,-16)
+], false, 'catmullrom', 0.5);
+const subU = t => Math.pow(clamp(t/LOOP,0,1), 0.92);
+const subSamples = [];
+for(let i=0;i<=48;i++) subSamples.push(subCurve.getPointAt(i/48, new THREE.Vector3()));
+
+{
+  const rg = new THREE.IcosahedronGeometry(1,1);
+  const rp = rg.attributes.position;
+  for(let i=0;i<rp.count;i++){
+    const x=rp.getX(i), y=rp.getY(i), z=rp.getZ(i);
+    const n = fbm(x*1.9+3.1, z*1.9+9.2, 3);
+    const s = 0.70 + n*0.62;
+    rp.setXYZ(i, x*s, y*s*0.72, z*s);
+  }
+  rp.needsUpdate = true; rg.computeVertexNormals();
+  const rocks = new THREE.InstancedMesh(rg, new THREE.MeshStandardMaterial({
+    color:0x2a343d, roughness:0.95, metalness:0.04,
+    normalMap:texGround, normalScale:new THREE.Vector2(1.1,1.1)
+  }), 260);
+  const d = new THREE.Object3D();
+  let n = 0, guard = 0;
+  while(n < 230 && guard < 4000){
+    guard++;
+    const a = rnd()*TAU, r = 25 + rnd()*640;
+    const x = Math.cos(a)*r + 15, z = Math.sin(a)*r - 30;
+    let bad = false;
+    for(const s of subSamples){ if((s.x-x)*(s.x-x)+(s.z-z)*(s.z-z) < 34*34){ bad=true; break; } }
+    if(x>25 && x<95 && z>-95 && z<-25) bad = true;
+    if(bad) continue;
+    const s = rr(1.6, 12);
+    d.position.set(x, -37 + terrainH(x,z) - s*0.18, z);
+    d.rotation.set(rr(-0.35,0.35), rr(0,TAU), rr(-0.35,0.35));
+    d.scale.set(s*rr(0.8,1.5), s*rr(0.45,0.95), s*rr(0.8,1.5));
+    d.updateMatrix();
+    rocks.setMatrixAt(n++, d.matrix);
+  }
+  rocks.count = n;
+  rocks.instanceMatrix.needsUpdate = true;
+  rocks.frustumCulled = false;
+  scene.add(rocks);
+}
+
+/* ==================================================================
+   3. 粒子（浮遊物質・発光プランクトン・遠景のクラゲ）
+   ================================================================== */
+const SW_VS = `
+attribute float aSeed;
+attribute float aSize;
+attribute vec3 aTint;
+uniform float uTime,uWrap,uGain,uBeam,uCosA,uCosB,uPulseR,uPulseW,uPulseG,uPS,uFogD;
+uniform vec3 uCam,uSubPos,uBeamDir,uTintA,uTintB,uBeamTint,uBox;
+varying vec3 vCol;
+void main(){
+  vec3 p = position;
+  float s1 = aSeed*6.2831853;
+  p.x += sin(uTime*0.19 + s1*3.0)*1.5 + sin(uTime*0.47 + s1*7.0)*0.30;
+  p.y += cos(uTime*0.16 + s1*5.0)*1.0 - uTime*0.06;
+  p.z += cos(uTime*0.21 + s1*4.0)*1.5;
+  if(uWrap > 0.5){
+    vec3 rel = p - uCam;
+    rel -= uBox * floor(rel/uBox + 0.5);
+    p = uCam + rel;
+  }
+  vec4 wp = modelMatrix * vec4(p,1.0);
+  vec4 mv = viewMatrix * wp;
+  gl_Position = projectionMatrix * mv;
+  vec3 d = wp.xyz - uSubPos;
+  float dist = length(d) + 1e-4;
+  float ca = dot(d/dist, normalize(uBeamDir));
+  float beam = smoothstep(uCosA,uCosB,ca) * uBeam * 1.9 / (1.0 + dist*dist*0.0035);
+  float g = (dist - uPulseR) / max(uPulseW,0.5);
+  float ring = exp(-g*g) * uPulseG;
+  float tw = 0.10 + 0.90*pow(0.5 + 0.5*sin(uTime*(0.5 + aSeed*1.6) + s1*11.0), 3.0);
+  vec3 tint = mix(uTintA, uTintB, fract(aSeed*7.31));
+  vec3 col = tint*tw*0.20;
+  col += mix(tint,uBeamTint,0.55) * beam * (0.7 + 2.5*tw);
+  col += tint * ring * (0.55 + 2.3*tw);
+  col *= uGain * exp(-uFogD*uFogD*dot(mv.xyz,mv.xyz));
+  vCol = col;
+  float sz = aSize * (1.0 + beam*1.5 + ring*2.2 + tw*0.12);
+  gl_PointSize = clamp(sz * uPS / max(-mv.z, 0.1), 0.0, 200.0);
+}`;
+const SW_FS = `
+varying vec3 vCol;
+void main(){
+  vec2 c = gl_PointCoord - 0.5;
+  float r2 = dot(c,c)*4.0;
+  if(r2 > 1.0) discard;
+  float a = exp(-r2*3.0);
+  float core = exp(-r2*18.0);
+  gl_FragColor = vec4(vCol*(a*0.80 + core*1.60), 1.0);
+}`;
+
+function makePoints(n, box, opts, place){
+  const pos = new Float32Array(n*3), seed = new Float32Array(n),
+        size = new Float32Array(n), tint = new Float32Array(n*3);
+  const c = new THREE.Color();
+  for(let i=0;i<n;i++){
+    const o = place(i);
+    pos[i*3]=o.x; pos[i*3+1]=o.y; pos[i*3+2]=o.z;
+    seed[i]=rnd(); size[i]=o.s;
+    c.set(o.c); tint[i*3]=c.r; tint[i*3+1]=c.g; tint[i*3+2]=c.b;
+  }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.BufferAttribute(pos,3));
+  g.setAttribute('aSeed', new THREE.BufferAttribute(seed,1));
+  g.setAttribute('aSize', new THREE.BufferAttribute(size,1));
+  g.setAttribute('aTint', new THREE.BufferAttribute(tint,3));
+  const m = new THREE.ShaderMaterial({
+    uniforms:{
+      uTime:U.time, uCam:U.camPos, uSubPos:U.subPos, uBeamDir:U.beamDir,
+      uPS:U.pointScale, uFogD:U.fogD, uPulseR:U.pulseR, uPulseW:U.pulseW, uPulseG:U.pulsePow,
+      uBox:{value:new THREE.Vector3(box.x,box.y,box.z)},
+      uWrap:{value:opts.wrap?1:0},
+      uGain:{value:opts.gain}, uBeam:{value:opts.beam},
+      uCosA:{value:Math.cos(opts.outer)}, uCosB:{value:Math.cos(opts.inner)},
+      uTintA:{value:new THREE.Color(opts.ta)},
+      uTintB:{value:new THREE.Color(opts.tb)},
+      uBeamTint:{value:new THREE.Color(opts.bt)}
+    },
+    vertexShader:SW_VS, fragmentShader:SW_FS,
+    transparent:true, depthWrite:false, blending:THREE.AdditiveBlending
+  });
+  const pts = new THREE.Points(g,m);
+  pts.frustumCulled = false;
+  scene.add(pts);
+  return pts;
+}
+
+const BOX = { x:220, y:130, z:220 };
+
+/* 浮遊物質（ Marine snow ）— カメラ周囲に包む */
+makePoints(7500, BOX, { wrap:true, gain:0.55, beam:1.5, inner:0.30, outer:0.60,
+  ta:0xbfe4ff, tb:0xffffff, bt:0xfff0cf }, ()=>({
+  x:rr(-110,110), y:rr(-65,65), z:rr(-110,110),
+  s:rr(0.035,0.13), c:0xd8ecff
+}));
+
+/* 発光プランクトンの群れ — 航路に沿って密度を高く */
+makePoints(5200, new THREE.Vector3(1,1,1), { wrap:false, gain:1.0, beam:2.1,
+  inner:0.26, outer:0.52, ta:0x63ffd2, tb:0x7fc8ff, bt:0xfff2d0 }, (i)=>{
+  if(i%3 !== 2){
+    const u = rnd();
+    const p = subCurve.getPointAt(u, new THREE.Vector3());
+    const a = rnd()*TAU, r = 4 + Math.pow(rnd(),0.6)*26;
+    return { x:p.x+Math.cos(a)*r, y:p.y+Math.sin(a)*r*0.55, z:p.z+Math.sin(a)*r,
+      s:rr(0.05,0.19), c: rnd()<0.5?0x6affd8:0x9fe8ff };
+  }
+  return { x:rr(-190,120), y:rr(-40,26), z:rr(-210,130), s:rr(0.04,0.16), c:0x8fd8ff };
+});
+
+/* 遠景に漂う発光生物 */
+makePoints(150, new THREE.Vector3(1,1,1), { wrap:false, gain:1.15, beam:0.5,
+  inner:0.2, outer:0.7, ta:0x8affff, tb:0xc9a0ff, bt:0xfff0cf }, ()=>({
+  x:rr(-140,110), y:rr(-24,18), z:rr(-150,120),
+  s:rr(0.5,1.5), c: rnd()<0.5?0x7ce8ff:0xb79bff
+}));
+
+/* ==================================================================
+   4. 潜水艇
+   ================================================================== */
+const sub = new THREE.Group();
+scene.add(sub);
+
+const matHull  = new THREE.MeshStandardMaterial({ color:0x9aa3ab, metalness:0.62, roughness:0.44, normalMap:texSub, normalScale:new THREE.Vector2(0.45,0.45) });
+const matDark  = new THREE.MeshStandardMaterial({ color:0x3c444c, metalness:0.7, roughness:0.5 });
+const matAcc   = new THREE.MeshStandardMaterial({ color:0xd2762c, metalness:0.45, roughness:0.55 });
+const matGlass = new THREE.MeshPhongMaterial({ color:0x0c1a28, shininess:140, specular:0x9dd6ff, transparent:true, opacity:0.55 });
+const matLamp  = new THREE.MeshStandardMaterial({ color:0x000000, emissive:0xfff0cc, emissiveIntensity:8, roughness:1, metalness:0 });
+const matCock  = new THREE.MeshStandardMaterial({ color:0x000000, emissive:0xffb765, emissiveIntensity:2.2, roughness:1, metalness:0 });
+
+{
+  const mid = new THREE.Mesh(new THREE.CylinderGeometry(1.7,1.7,3.4,28,1,false), matHull);
+  mid.rotation.x = Math.PI/2; scene.add; sub.add(mid);
+
+  const nose = new THREE.Mesh(new THREE.SphereGeometry(1.7,28,20), matHull);
+  nose.scale.set(1,1,1.55); nose.position.z = 1.7; sub.add(nose);
+
+  const tail = new THREE.Mesh(new THREE.CylinderGeometry(0.45,1.7,2.6,24,1,false), matHull);
+  tail.rotation.x = -Math.PI/2; tail.position.z = -3.0; sub.add(tail);
+
+  const dome = new THREE.Mesh(new THREE.SphereGeometry(1.15,24,18), matGlass);
+  dome.scale.set(1,0.95,1.05); dome.position.set(0,0.05,3.55); sub.add(dome);
+  const cock = new THREE.Mesh(new THREE.SphereGeometry(0.5,14,10), matCock);
+  cock.position.set(0,0.0,3.25); sub.add(cock);
+
+  const sail = new THREE.Mesh(new THREE.BoxGeometry(1.15,1.35,2.5), matDark);
+  sail.position.set(0,2.05,0.1); sub.add(sail);
+  const sailTop = new THREE.Mesh(new THREE.SphereGeometry(1,18,12), matDark);
+  sailTop.scale.set(0.58,0.34,1.25); sailTop.position.set(0,2.72,0.1); sub.add(sailTop);
+  const stripe = new THREE.Mesh(new THREE.BoxGeometry(1.2,0.22,2.0), matAcc);
+  stripe.position.set(0,2.45,0.1); sub.add(stripe);
+  const mast = new THREE.Mesh(new THREE.CylinderGeometry(0.07,0.07,1.5,8), matDark);
+  mast.position.set(0,3.4,-0.4); sub.add(mast);
+
+  const finV1 = new THREE.Mesh(new THREE.BoxGeometry(0.14,1.9,1.35), matAcc);
+  finV1.position.set(0,1.9,-3.9); finV1.rotation.x = 0.12; sub.add(finV1);
+  const finV2 = finV1.clone(); finV2.position.y = -1.9; finV2.rotation.x = -0.12; sub.add(finV2);
+  const finH1 = new THREE.Mesh(new THREE.BoxGeometry(1.9,0.14,1.35), matAcc);
+  finH1.position.set(1.9,0,-3.9); finH1.rotation.z = -0.1; sub.add(finH1);
+  const finH2 = finH1.clone(); finH2.position.x = -1.9; finH2.rotation.z = 0.1; sub.add(finH2);
+
+  const duct = new THREE.Mesh(new THREE.TorusGeometry(1.05,0.14,8,26), matDark);
+  duct.position.z = -4.7; sub.add(duct);
+
+  const prop = new THREE.Group(); prop.position.z = -4.7; sub.add(prop);
+  for(let i=0;i<4;i++){
+    const b = new THREE.Mesh(new THREE.BoxGeometry(0.09,0.95,0.42), matDark);
+    b.position.set(0,0.5,0); b.rotation.y = 0.5;
+    const holder = new THREE.Group(); holder.rotation.z = i/4*TAU; holder.add(b);
+    prop.add(holder);
+  }
+  sub.userData.prop = prop;
+
+  for(const sx of [-1.45,1.45]){
+    const th = new THREE.Mesh(new THREE.CylinderGeometry(0.34,0.34,1.0,14), matDark);
+    th.rotation.x = Math.PI/2; th.position.set(sx,-0.35,-0.6); sub.add(th);
+    const td = new THREE.Mesh(new THREE.TorusGeometry(0.36,0.07,6,18), matDark);
+    td.position.set(sx,-0.35,-1.1); sub.add(td);
+  }
+  for(const sx of [-0.7,0.7]){
+    const a1 = new THREE.Mesh(new THREE.CylinderGeometry(0.11,0.13,1.5,10), matDark);
+    a1.position.set(sx,-1.25,2.3); a1.rotation.x = 1.1; sub.add(a1);
+    const a2 = new THREE.Mesh(new THREE.CylinderGeometry(0.09,0.1,1.2,10), matDark);
+    a2.position.set(sx,-0.55,3.15); a2.rotation.x = -0.5; sub.add(a2);
+    const claw = new THREE.Mesh(new THREE.BoxGeometry(0.1,0.1,0.5), matDark);
+    claw.position.set(sx,-0.95,3.65); sub.add(claw);
+  }
+  const housing = new THREE.Mesh(new THREE.CylinderGeometry(0.42,0.48,0.55,18), matDark);
+  housing.rotation.x = Math.PI/2; housing.position.set(0,0.62,3.55); sub.add(housing);
+  const lens = new THREE.Mesh(new THREE.SphereGeometry(0.4,16,12), matLamp);
+  lens.position.set(0,0.62,3.85); sub.add(lens);
+
+  const navR = new THREE.Mesh(new THREE.SphereGeometry(0.13,10,8),
+    new THREE.MeshStandardMaterial({color:0x000000, emissive:0xff3355, emissiveIntensity:5}));
+  navR.position.set(-1.62,0.35,-2.4); sub.add(navR);
+  const navG = new THREE.Mesh(new THREE.SphereGeometry(0.13,10,8),
+    new THREE.MeshStandardMaterial({color:0x000000, emissive:0x33ff88, emissiveIntensity:5}));
+  navG.position.set(1.62,0.35,-2.4); sub.add(navG);
+  const strobeMat = new THREE.MeshStandardMaterial({color:0x000000, emissive:0xffffff, emissiveIntensity:0});
+  const strobe = new THREE.Mesh(new THREE.SphereGeometry(0.15,10,8), strobeMat);
+  strobe.position.set(0,4.2,-0.4); sub.add(strobe);
+  sub.userData.strobe = strobeMat;
+}
+
+/* 主光と補助光 */
+const spot = new THREE.SpotLight(0xffe9c6, 4200, 320, 0.44, 0.82, 1.55);
+spot.position.set(0,0.62,3.9);
+sub.add(spot);
+const spotTarget = new THREE.Object3D();
+spotTarget.position.set(0,-0.6,60);
+sub.add(spotTarget);
+spot.target = spotTarget;
+
+const lampFill = new THREE.PointLight(0xffd39a, 90, 46, 2.0);
+lampFill.position.set(0,0.4,3.4);
+sub.add(lampFill);
+
+/* 光軸（コーン） */
+function makeBeamMat(inten, len, col){
+  return new THREE.ShaderMaterial({
+    uniforms:{ uTime:U.time, uFogD:U.fogD, uInt:{value:inten}, uLen:{value:len},
+               uCol:{value:new THREE.Color(col)} },
+    vertexShader:`
+      varying vec3 vN,vW,vL; varying float vD;
+      void main(){ vL = position;
+        vec4 wp = modelMatrix*vec4(position,1.0); vW = wp.xyz;
+        vN = normalize(mat3(modelMatrix)*normal);
+        vec4 mv = viewMatrix*wp; vD = -mv.z;
+        gl_Position = projectionMatrix*mv; }`,
+    fragmentShader:`
+      uniform float uTime,uInt,uLen,uFogD; uniform vec3 uCol;
+      varying vec3 vN,vW,vL; varying float vD;
+      void main(){
+        vec3 N = normalize(vN);
+        vec3 V = normalize(cameraPosition - vW);
+        float facing = abs(dot(N,V));
+        float f = clamp(vL.z/uLen, 0.0, 1.0);
+        float ang = atan(vL.y, vL.x);
+        float streak = 0.70 + 0.30*sin(ang*7.0 + uTime*0.55 + f*9.0)*sin(ang*3.0 - uTime*0.4 + f*4.0);
+        float a = pow(facing,1.7)*streak*(1.0-f*f)*smoothstep(0.0,0.12,f);
+        a *= exp(-uFogD*uFogD*vD*vD);
+        gl_FragColor = vec4(uCol*a*uInt, 1.0);
+      }`,
+    transparent:true, depthWrite:false, side:THREE.DoubleSide, blending:THREE.AdditiveBlending
+  });
+}
+const beamOuter = new THREE.Mesh(new THREE.CylinderGeometry(0.45,15.5,72,32,1,true), makeBeamMat(0.42,72,0xffe6bb));
+beamOuter.geometry.translate(0,-36,0); beamOuter.geometry.rotateX(-Math.PI/2);
+beamOuter.position.set(0,0.62,3.9); beamOuter.frustumCulled = false; sub.add(beamOuter);
+const beamInner = new THREE.Mesh(new THREE.CylinderGeometry(0.35,6.5,58,28,1,true), makeBeamMat(0.85,58,0xfff3d8));
+beamInner.geometry.translate(0,-29,0); beamInner.geometry.rotateX(-Math.PI/2);
+beamInner.position.set(0,0.62,3.9); beamInner.frustumCulled = false; sub.add(beamInner);
+
+/* 気泡（艇の局部座標系） */
+const bub = (()=>{
+  const N = 240;
+  const pos = new Float32Array(N*3), al = new Float32Array(N);
+  const rec = [];
+  for(let i=0;i<N;i++) rec.push({ ox:rr(-1.1,1.1), oy:rr(-0.9,0.5), oz:rr(-1.0,0.4),
+    ph:rnd(), rise:rr(1.1,2.3), sw:rr(0.2,0.8), life:rr(2.6,4.4) });
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.BufferAttribute(pos,3).setUsage(THREE.DynamicDrawUsage));
+  g.setAttribute('aA', new THREE.BufferAttribute(al,1).setUsage(THREE.DynamicDrawUsage));
+  const m = new THREE.ShaderMaterial({
+    uniforms:{ uPS:U.pointScale },
+    vertexShader:`attribute float aA; uniform float uPS; varying float vA;
+      void main(){ vA = aA; vec4 mv = modelViewMatrix*vec4(position,1.0);
+        gl_Position = projectionMatrix*mv;
+        gl_PointSize = clamp(0.13*uPS/max(-mv.z,0.1), 0.0, 46.0); }`,
+    fragmentShader:`varying float vA;
+      void main(){
+        float r = length(gl_PointCoord-0.5)*2.0;
+        float ring = exp(-pow((r-0.70)/0.17,2.0));
+        float core = exp(-r*r*3.0)*0.22;
+        vec3 col = vec3(0.55,0.78,0.95)*(ring*0.85+core)*vA;
+        gl_FragColor = vec4(col,1.0); }`,
+    transparent:true, depthWrite:false, blending:THREE.AdditiveBlending
+  });
+  const p = new THREE.Points(g,m);
+  p.frustumCulled = false;
+  sub.add(p);
+  return { g, pos, al, rec };
+})();
+
+/* ==================================================================
+   5. クラゲ（bell + 触手）
+   ================================================================== */
+function bellPoint(v,u,ph,out){
+  const R0 = 5.0*(1.0 + 0.20*Math.sin(ph));
+  const H0 = 4.4*(1.0 - 0.16*Math.sin(ph));
+  const ang = u*TAU;
+  const sv = Math.max(0.001, Math.sin(v*1.42));
+  const cv = Math.cos(v*1.30);
+  let r = R0*Math.pow(sv,0.85);
+  let y = H0*cv;
+  const flare = sstep(0.55,1.0,v);
+  r *= 1.0 + 0.34*flare*(0.5+0.5*Math.sin(ph));
+  y += 0.75*flare*Math.sin(ph) + 0.55*flare;
+  r *= 1.0 + 0.075*Math.sin(ang*7.0 + ph*0.6)*flare;
+  out.set(Math.cos(ang)*r, y, Math.sin(ang)*r);
+}
+const BELL_VS = `
+  varying vec3 vN,vW; varying vec2 vU; varying float vD;
+  void main(){ vU = uv;
+    vec4 wp = modelMatrix*vec4(position,1.0); vW = wp.xyz;
+    vN = normalize(mat3(modelMatrix)*normal);
+    vec4 mv = viewMatrix*wp; vD = -mv.z;
+    gl_Position = projectionMatrix*mv; }`;
+const BELL_FS = `
+  uniform vec3 uA,uB; uniform float uGain,uPulse,uTime,uFogD;
+  varying vec3 vN,vW; varying vec2 vU; varying float vD;
+  void main(){
+    vec3 N = normalize(vN);
+    vec3 V = normalize(cameraPosition - vW);
+    float fres = pow(1.0 - abs(dot(N,V)), 2.2);
+    float rim  = smoothstep(0.5,1.0,vU.x);
+    float ribs = smoothstep(0.55,1.0,abs(sin(vU.y*6.2831*8.0)));
+    float veins= smoothstep(0.72,1.0,abs(sin(vU.y*6.2831*3.0 + sin(vU.x*6.0)*1.2)));
+    vec3 col = uA*(0.10 + ribs*0.12);
+    col += uB*(fres*1.35 + rim*(0.45+1.5*uPulse) + veins*0.30);
+    col *= uGain * exp(-uFogD*uFogD*vD*vD);
+    gl_FragColor = vec4(col,1.0);
+  }`;
+
+function makeJelly(cfg){
+  const NV=15, NU=20, NT=cfg.tent||12, NS=15;
+  const g = new THREE.BufferGeometry();
+  const pos = new Float32Array(NV*NU*3);
+  const nor = new Float32Array(NV*NU*3);
+  const uvs = new Float32Array(NV*NU*2);
+  const idx = [];
+  for(let i=0;i<NV;i++) for(let j=0;j<NU;j++){
+    uvs[(i*NU+j)*2] = i/(NV-1); uvs[(i*NU+j)*2+1] = j/NU;
+  }
+  for(let i=0;i<NV-1;i++) for(let j=0;j<NU;j++){
+    const a=i*NU+j, b=i*NU+(j+1)%NU, c=(i+1)*NU+j, d=(i+1)*NU+(j+1)%NU;
+    idx.push(a,c,b, b,c,d);
+  }
+  g.setAttribute('position', new THREE.BufferAttribute(pos,3).setUsage(THREE.DynamicDrawUsage));
+  g.setAttribute('normal',   new THREE.BufferAttribute(nor,3).setUsage(THREE.DynamicDrawUsage));
+  g.setAttribute('uv',       new THREE.BufferAttribute(uvs,2));
+  g.setIndex(idx);
+
+  const mat = new THREE.ShaderMaterial({
+    uniforms:{ uA:{value:new THREE.Color(cfg.colA)}, uB:{value:new THREE.Color(cfg.colB)},
+               uGain:{value:cfg.gain}, uPulse:{value:0}, uTime:U.time, uFogD:U.fogD },
+    vertexShader:BELL_VS, fragmentShader:BELL_FS,
+    transparent:true, depthWrite:false, side:THREE.DoubleSide, blending:THREE.AdditiveBlending
+  });
+  const bell = new THREE.Mesh(g,mat);
+  bell.frustumCulled = false;
+
+  const segs = NT*NS*2;
+  const lp = new Float32Array(segs*3), lc = new Float32Array(segs*3);
+  const lg = new THREE.BufferGeometry();
+  lg.setAttribute('position', new THREE.BufferAttribute(lp,3).setUsage(THREE.DynamicDrawUsage));
+  lg.setAttribute('color',    new THREE.BufferAttribute(lc,3));
+  const base = new THREE.Color(cfg.colB);
+  let k=0;
+  for(let i=0;i<NT;i++) for(let s=0;s<NS;s++) for(let e=0;e<2;e++){
+    const f = (s+e)/NS;
+    const w = Math.pow(1.0-f,1.6)*0.9;
+    lc[k++] = base.r*w; lc[k++] = base.g*w; lc[k++] = base.b*w;
+  }
+  const lines = new THREE.LineSegments(lg, new THREE.LineBasicMaterial({
+    vertexColors:true, transparent:true, depthWrite:false, fog:false, blending:THREE.AdditiveBlending
+  }));
+  lines.frustumCulled = false;
+
+  const grp = new THREE.Group();
+  grp.add(bell); grp.add(lines);
+  grp.scale.setScalar(cfg.scale);
+  grp.position.copy(cfg.pos);
+  scene.add(grp);
+
+  const tmpA = new THREE.Vector3(), tmpB = new THREE.Vector3(), tmpC = new THREE.Vector3();
+  const len = 13.0, spd = cfg.spd || 1.0;
+
+  return {
+    grp,
+    update(t){
+      const ph = t*spd + cfg.phase;
+      const pu = 0.5+0.5*Math.sin(ph);
+      mat.uniforms.uPulse.value = pu;
+      const bp = g.attributes.position;
+      for(let i=0;i<NV;i++){
+        const v = i/(NV-1);
+        for(let j=0;j<NU;j++){
+          bellPoint(v, j/NU, ph, tmpA);
+          bp.setXYZ(i*NU+j, tmpA.x, tmpA.y, tmpA.z);
+        }
+      }
+      bp.needsUpdate = true;
+      g.computeVertexNormals();
+
+      const P = lg.attributes.position.array;
+      let w = 0;
+      for(let i=0;i<NT;i++){
+        const u = i/NT + 0.017;
+        bellPoint(1.0, u, ph, tmpA);
+        for(let s=0;s<NS;s++){
+          for(let e=0;e<2;e++){
+            const f = (s+e)/NS;
+            tmpB.copy(tmpA).multiplyScalar(1.0 - 0.32*f);
+            tmpB.y -= f*len*(1.0 + 0.10*Math.sin(t*0.8 + i));
+            tmpB.x += Math.sin(t*1.05*spd + f*4.2 + i*1.7)*1.1*f;
+            tmpB.z += Math.cos(t*0.92*spd + f*3.6 + i*2.3)*1.1*f;
+            P[w++] = tmpB.x; P[w++] = tmpB.y; P[w++] = tmpB.z;
+          }
+        }
+      }
+      lg.attributes.position.needsUpdate = true;
+    }
+  };
+}
+
+const hjU = 0.37;
+const hj = subCurve.getPointAt(hjU, new THREE.Vector3());
+const hTan = subCurve.getTangentAt(hjU, new THREE.Vector3()).normalize();
+const hSide = new THREE.Vector3(-hTan.z,0,hTan.x).normalize();
+const heroPos = hj.clone().addScaledVector(hSide, 11).add(new THREE.Vector3(0,3.2,0));
+
+const jellies = [
+  makeJelly({ pos:heroPos, scale:1.0, phase:0.4, colA:0x0e2a5a, colB:0x64f4ff, gain:1.0, spd:1.0, tent:13 }),
+  makeJelly({ pos:new THREE.Vector3(-72,5,72), scale:0.55, phase:2.1, colA:0x12204e, colB:0x8ec8ff, gain:0.85, spd:0.7, tent:9 }),
+  makeJelly({ pos:new THREE.Vector3(16,-3,17), scale:0.42, phase:4.4, colA:0x0f2a44, colB:0xa0ffd8, gain:0.9, spd:0.85, tent:9 }),
+  makeJelly({ pos:new THREE.Vector3(30,-12,-16), scale:0.7, phase:5.6, colA:0x161f52, colB:0x7ff0ff, gain:0.8, spd:0.6, tent:11 })
+];
+
+/* ==================================================================
+   6. 細長い発光生物（管水母）
+   ================================================================== */
+const siph = (()=>{
+  const N = 120;
+  const pos = new Float32Array(N*3), col = new Float32Array(N*3);
+  const c = new THREE.Color(0x9be8ff);
+  for(let i=0;i<N;i++){
+    const f = i/(N-1);
+    const w = Math.pow(1.0-f,0.7)*(0.35+0.65*Math.pow(0.5+0.5*Math.sin(f*24.0),2.0));
+    col[i*3]=c.r*w; col[i*3+1]=c.g*w; col[i*3+2]=c.b*w;
+  }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.BufferAttribute(pos,3).setUsage(THREE.DynamicDrawUsage));
+  g.setAttribute('color', new THREE.BufferAttribute(col,3));
+  const line = new THREE.Line(g, new THREE.LineBasicMaterial({
+    vertexColors:true, transparent:true, depthWrite:false, fog:false, blending:THREE.AdditiveBlending }));
+  line.frustumCulled = false;
+  scene.add(line);
+  const org = subCurve.getPointAt(0.5, new THREE.Vector3()).add(new THREE.Vector3(16,7,-5));
+  return {
+    update(t){
+      const P = g.attributes.position.array;
+      for(let i=0;i<N;i++){
+        const f = i/(N-1);
+        P[i*3  ] = org.x + f*10 + Math.sin(t*0.5 + f*7.0)*2.2*f;
+        P[i*3+1] = org.y - f*16 + Math.sin(t*0.7 + f*5.0)*1.4;
+        P[i*3+2] = org.z + Math.cos(t*0.45 + f*6.0)*2.6*f + f*6.0;
+      }
+      g.attributes.position.needsUpdate = true;
+    }
+  };
+})();
+
+/* ==================================================================
+   7. 巨大な古代生物
+   ================================================================== */
+const crCurve = new THREE.CatmullRomCurve3([
+  new THREE.Vector3( 46,-19,-38),
+  new THREE.Vector3( 58,-25,-46),
+  new THREE.Vector3( 72,-31,-60),
+  new THREE.Vector3( 78,-33,-95),
+  new THREE.Vector3( 58,-34,-135),
+  new THREE.Vector3( 15,-34,-160),
+  new THREE.Vector3(-45,-34,-150),
+  new THREE.Vector3(-110,-34.5,-105)
+], false, 'catmullrom', 0.5);
+
+const CRN = 190, CRM = 16;
+const crBase = [], crCent = [], crTan = [];
+for(let i=0;i<CRN;i++){ crBase.push(new THREE.Vector3()); crCent.push(new THREE.Vector3()); crTan.push(new THREE.Vector3()); }
+{
+  const pts = crCurve.getSpacedPoints(CRN-1);
+  for(let i=0;i<CRN;i++) crBase[i].copy(pts[i]);
+}
+const RADK = [[0.0,0.15],[0.05,2.4],[0.18,5.0],[0.42,8.0],[0.62,7.2],[0.82,5.4],[1.0,4.3]];
+function bodyRadius(u){
+  for(let i=0;i<RADK.length-1;i++){
+    const a = RADK[i], b = RADK[i+1];
+    if(u <= b[0] || i === RADK.length-2){
+      const f = clamp((u-a[0])/((b[0]-a[0])||1),0,1);
+      return lerp(a[1],b[1], f*f*(3-2*f));
+    }
+  }
+  return 1;
+}
+
+const crGeo = new THREE.BufferGeometry();
+const crPos = new Float32Array(CRN*CRM*3);
+const crNor = new Float32Array(CRN*CRM*3);
+const crUva = new Float32Array(CRN*CRM*2);
+{
+  const idx = [];
+  for(let i=0;i<CRN-1;i++) for(let j=0;j<CRM;j++){
+    const a=i*CRM+j, b=i*CRM+(j+1)%CRM, c=(i+1)*CRM+j, d=(i+1)*CRM+(j+1)%CRM;
+    idx.push(a,c,b, b,c,d);
+  }
+  let k=0;
+  for(let i=0;i<CRN;i++) for(let j=0;j<CRM;j++){
+    crUva[k++] = (i/(CRN-1))*42.0;
+    crUva[k++] = (j/CRM)*7.0;
+  }
+  crGeo.setIndex(idx);
+}
+crGeo.setAttribute('position', new THREE.BufferAttribute(crPos,3).setUsage(THREE.DynamicDrawUsage));
+crGeo.setAttribute('normal',   new THREE.BufferAttribute(crNor,3).setUsage(THREE.DynamicDrawUsage));
+crGeo.setAttribute('uv',       new THREE.BufferAttribute(crUva,2));
+crGeo.setAttribute('aU',       new THREE.BufferAttribute(new Float32Array(CRN*CRM),1));
+crGeo.setAttribute('aV',       new THREE.BufferAttribute(new Float32Array(CRN*CRM),1));
+{
+  const ua = crGeo.attributes.aU.array, va = crGeo.attributes.aV.array;
+  let k=0;
+  for(let i=0;i<CRN;i++) for(let j=0;j<CRM;j++){ ua[k] = i/(CRN-1); va[k] = j/CRM; k++; }
+  crGeo.attributes.aU.needsUpdate = true;
+  crGeo.attributes.aV.needsUpdate = true;
+}
+
+const skinMat = new THREE.MeshStandardMaterial({
+  color:0x25313f, roughness:0.56, metalness:0.14,
+  normalMap:texSkin, normalScale:new THREE.Vector2(1.15,1.15)
+});
+skinMat.onBeforeCompile = (sh)=>{
+  sh.uniforms.uTime = U.time;
+  sh.uniforms.uWake = U.wakeGlow;
+  sh.uniforms.uGlowC = U.glowCol;
+  sh.vertexShader = sh.vertexShader
+    .replace('#include <common>', '#include <common>\nattribute float aU;\nattribute float aV;\nvarying float vU;\nvarying float vV;')
+    .replace('#include <begin_vertex>', '#include <begin_vertex>\nvU = aU;\nvV = aV;');
+  sh.fragmentShader = sh.fragmentShader
+    .replace('#include <common>', '#include <common>\nvarying float vU;\nvarying float vV;\nuniform float uTime;\nuniform float uWake;\nuniform vec3 uGlowC;')
+    .replace('#include <emissivemap_fragment>', `#include <emissivemap_fragment>
+      {
+        float uu = vU*190.0;
+        float ww = vV*11.0;
+        vec2 gg = vec2(fract(uu)-0.5, fract(ww)-0.5);
+        float dots = smoothstep(0.30, 0.05, length(gg));
+        float uw = 1.12 - fract(uTime*0.155)*1.36;
+        float dw = vU - uw;
+        float band = exp(-dw*dw*620.0);
+        float persist = uWake*(0.22 + 0.30*sin(vU*58.0 - uTime*1.5));
+        float e = dots*(band*4.2*uWake + max(persist,0.0)*1.15);
+        e += smoothstep(0.985, 1.0, cos(vV*6.2831*3.0))*uWake*0.45;
+        totalEmissiveRadiance += uGlowC*max(e,0.0)*1.7;
+      }`);
+};
+const bodyMesh = new THREE.Mesh(crGeo, skinMat);
+bodyMesh.frustumCulled = false;
+scene.add(bodyMesh);
+
+/* --- 頭部 --- */
+const headMat = new THREE.MeshStandardMaterial({
+  color:0x25313f, roughness:0.54, metalness:0.14,
+  normalMap:texSkin, normalScale:new THREE.Vector2(0.8,0.8)
+});
+const headGrp = new THREE.Group();
+scene.add(headGrp);
+let jaw, lidTL, lidTR, lidBL, lidBR, eyeMat, mouthMat;
+{
+  const cran = new THREE.Mesh(new THREE.SphereGeometry(1,30,22), headMat);
+  cran.scale.set(4.3,3.7,5.2); cran.position.set(0,0.2,0.4); headGrp.add(cran);
+
+  const snout = new THREE.Mesh(new THREE.SphereGeometry(1,26,18), headMat);
+  snout.scale.set(3.3,2.4,4.5); snout.position.set(0,-0.5,4.2); headGrp.add(snout);
+
+  const collar = new THREE.Mesh(new THREE.SphereGeometry(1,24,18), headMat);
+  collar.scale.set(4.2,3.5,3.0); collar.position.set(0,0,-3.4); headGrp.add(collar);
+
+  jaw = new THREE.Group(); jaw.position.set(0,-1.4,0.6); headGrp.add(jaw);
+  const jawM = new THREE.Mesh(new THREE.SphereGeometry(1,26,18), headMat);
+  jawM.scale.set(3.1,1.8,4.5); jawM.position.set(0,-1.0,3.3); jaw.add(jawM);
+
+  mouthMat = new THREE.MeshBasicMaterial({ color:0x000000, fog:true });
+  const mouth = new THREE.Mesh(new THREE.SphereGeometry(1,20,14), mouthMat);
+  mouth.scale.set(2.3,0.7,3.6); mouth.position.set(0,-1.15,3.4); jaw.add(mouth);
+
+  for(const sx of [-1,1]){
+    const fin = new THREE.Mesh(new THREE.ConeGeometry(1.5,4.6,10), headMat);
+    fin.scale.set(0.28,1,0.75);
+    fin.position.set(sx*4.0,0.9,-1.2);
+    fin.rotation.z = sx*1.25; fin.rotation.y = sx*0.35;
+    headGrp.add(fin);
+    const brow = new THREE.Mesh(new THREE.SphereGeometry(1,16,12), headMat);
+    brow.scale.set(1.5,0.55,1.7); brow.position.set(sx*3.7,3.0,2.4); headGrp.add(brow);
+  }
+
+  eyeMat = new THREE.ShaderMaterial({
+    uniforms:{ uOpen:{value:0}, uTime:U.time, uGlow:{value:new THREE.Color(0x54e6ff)}, uHot:{value:new THREE.Color(0xd8ffff)} },
+    vertexShader:`varying vec3 vL,vN,vW;
+      void main(){ vL = position;
+        vec4 wp = modelMatrix*vec4(position,1.0); vW = wp.xyz;
+        vN = normalize(mat3(modelMatrix)*normal);
+        gl_Position = projectionMatrix*viewMatrix*wp; }`,
+    fragmentShader:`
+      uniform float uOpen,uTime; uniform vec3 uGlow,uHot;
+      varying vec3 vL,vN,vW;
+      void main(){
+        vec3 N = normalize(vN);
+        vec3 V = normalize(cameraPosition - vW);
+        float rr = length(vL.xy)/2.1;
+        float iris  = smoothstep(0.66,0.28,rr);
+        float pupil = smoothstep(0.30,0.17,rr);
+        float ring  = smoothstep(0.66,0.56,rr)*smoothstep(0.44,0.56,rr);
+        vec3 col = vec3(0.008,0.016,0.024);
+        col = mix(col, uGlow*1.75, iris);
+        col *= (1.0 - pupil*0.93);
+        col += uGlow*ring*1.25;
+        col += uHot*pow(clamp(N.z,0.0,1.0),6.0)*0.85;
+        col += uGlow*pow(1.0-clamp(dot(N,V),0.0,1.0),3.0)*0.45;
+        col *= uOpen*(0.88+0.12*sin(uTime*2.3));
+        gl_FragColor = vec4(col,1.0);
+      }`,
+    side:THREE.FrontSide
+  });
+
+  const eyes = [];
+  for(const sx of [-1,1]){
+    const e = new THREE.Group();
+    e.position.set(sx*3.9,1.9,2.9);
+    e.rotation.y = sx*0.42; e.rotation.x = -0.12;
+    headGrp.add(e);
+    const ball = new THREE.Mesh(new THREE.SphereGeometry(2.1,26,20), eyeMat);
+    e.add(ball);
+    const lt = new THREE.Mesh(new THREE.SphereGeometry(2.26,22,14,0,TAU,0,Math.PI*0.55), headMat);
+    const lb = new THREE.Mesh(new THREE.SphereGeometry(2.26,22,14,0,TAU,Math.PI*0.45,Math.PI*0.55), headMat);
+    e.add(lt); e.add(lb);
+    eyes.push({ lt, lb });
+  }
+  lidTL = eyes[0].lt; lidBL = eyes[0].lb; lidTR = eyes[1].lt; lidBR = eyes[1].lb;
+}
+
+const crLight = new THREE.PointLight(0x3fd8ff, 0, 420, 1.7);
+scene.add(crLight);
+
+/* 堆積物（覚醒で舞い上がる） */
+const sed = (()=>{
+  const N = 620;
+  const pos = new Float32Array(N*3), dir = new Float32Array(N*3);
+  const spd = new Float32Array(N), t0 = new Float32Array(N), life = new Float32Array(N), sz = new Float32Array(N);
+  for(let i=0;i<N;i++){
+    const u = 0.60 + rnd()*0.40;
+    const b = crBase[Math.floor(u*(CRN-1))];
+    pos[i*3]   = b.x + rr(-15,15);
+    pos[i*3+1] = -36.5 + rr(-1.5,2.5);
+    pos[i*3+2] = b.z + rr(-15,15);
+    const a = rnd()*TAU, el = rr(0.1,1.0);
+    dir[i*3]   = Math.cos(a)*(1.0-el*0.5);
+    dir[i*3+1] = 0.25 + el*0.9;
+    dir[i*3+2] = Math.sin(a)*(1.0-el*0.5);
+    spd[i] = rr(1.0,4.2); t0[i] = 34.2 + rnd()*4.2; life[i] = rr(7,13); sz[i] = rr(3,10);
+  }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.BufferAttribute(pos,3));
+  g.setAttribute('aDir', new THREE.BufferAttribute(dir,3));
+  g.setAttribute('aSpd', new THREE.BufferAttribute(spd,1));
+  g.setAttribute('aT0',  new THREE.BufferAttribute(t0,1));
+  g.setAttribute('aLife',new THREE.BufferAttribute(life,1));
+  g.setAttribute('aSize',new THREE.BufferAttribute(sz,1));
+  const m = new THREE.ShaderMaterial({
+    uniforms:{ uT:U.time, uPS:U.pointScale, uFogD:U.fogD, uGain:{value:1.0} },
+    vertexShader:`
+      attribute vec3 aDir; attribute float aSpd,aT0,aLife,aSize;
+      uniform float uT,uPS,uFogD,uGain; varying float vA;
+      void main(){
+        float age = uT - aT0;
+        if(age < 0.0 || age > aLife){ gl_Position = vec4(0.0,0.0,-3.0,1.0); gl_PointSize = 0.0; vA = 0.0; return; }
+        float k = age/aLife;
+        vec3 p = position + aDir*aSpd*(1.0-exp(-age*0.5))*3.2;
+        p.y += age*0.8*(0.3 + aSpd*0.12);
+        p.x += sin(age*0.55 + aT0*3.0)*2.0*k;
+        p.z += cos(age*0.47 + aT0*2.0)*2.0*k;
+        vec4 wp = modelMatrix*vec4(p,1.0);
+        vec4 mv = viewMatrix*wp;
+        gl_Position = projectionMatrix*mv;
+        float d = -mv.z;
+        vA = uGain*smoothstep(0.0,0.14,k)*(1.0-smoothstep(0.35,1.0,k))*exp(-uFogD*uFogD*d*d);
+        gl_PointSize = clamp(aSize*(0.6+k*2.0)*uPS/max(d,0.1), 0.0, 260.0);
+      }`,
+    fragmentShader:`
+      varying float vA;
+      void main(){
+        vec2 c = gl_PointCoord-0.5;
+        float r2 = dot(c,c)*4.0;
+        if(r2>1.0) discard;
+        float a = exp(-r2*2.6);
+        gl_FragColor = vec4(vec3(0.30,0.44,0.52)*a*vA*0.42, 1.0);
+      }`,
+    transparent:true, depthWrite:false, blending:THREE.AdditiveBlending
+  });
+  const p = new THREE.Points(g,m);
+  p.frustumCulled = false;
+  scene.add(p);
+  return p;
+})();
+
+function crCenter(u,t,wake,out){
+  const i = clamp(u,0,1)*(CRN-1);
+  const i0 = Math.floor(i), i1 = Math.min(i0+1, CRN-1), f = i-i0;
+  out.copy(crBase[i0]).lerp(crBase[i1], f);
+  const s = sstep(0.58,1.0,u), s2 = s*s;
+  out.y += wake*17.0*(0.35+0.65*s);
+  out.x -= wake*7.0*s2;
+  out.z += wake*5.0*s2;
+  const amp = (0.18 + 3.0*sstep(0.30,1.0,u))*(0.12+0.88*wake);
+  const ph = u*6.5 - t*1.35;
+  out.x += Math.sin(ph)*amp*0.80;
+  out.y += Math.sin(ph*0.8+1.7)*amp*0.50;
+  out.z += Math.cos(ph*0.9)*amp*0.60;
+  out.y += Math.sin(t*0.35 + u*2.0)*0.28*(1.0-wake);
+}
+
+const _c0 = new THREE.Vector3(), _c1 = new THREE.Vector3(), _hdir = new THREE.Vector3(), _look = new THREE.Vector3();
+function updateCreature(t, wake, eyeOpen){
+  for(let i=0;i<CRN;i++) crCenter(i/(CRN-1), t, wake, crCent[i]);
+  for(let i=0;i<CRN;i++){
+    const a = crCent[Math.max(0,i-1)], b = crCent[Math.min(CRN-1,i+1)];
+    crTan[i].set(b.x-a.x, b.y-a.y, b.z-a.z);
+    if(crTan[i].lengthSq() < 1e-9) crTan[i].set(0,0,1);
+    crTan[i].normalize();
+  }
+  const P = crGeo.attributes.position.array, N = crGeo.attributes.normal.array;
+  let k = 0;
+  for(let i=0;i<CRN;i++){
+    const u = i/(CRN-1);
+    const c = crCent[i], T = crTan[i];
+    let rx=0, ry=1, rz=0;
+    if(Math.abs(T.y) > 0.92){ rx=0; ry=0; rz=1; }
+    let sx = T.y*rz - T.z*ry, sy = T.z*rx - T.x*rz, sz = T.x*ry - T.y*rx;
+    let sl = Math.sqrt(sx*sx+sy*sy+sz*sz); if(sl < 1e-6) sl = 1;
+    sx/=sl; sy/=sl; sz/=sl;
+    let ux = sy*T.z - sz*T.y, uy = sz*T.x - sx*T.z, uz = sx*T.y - sy*T.x;
+    let ul = Math.sqrt(ux*ux+uy*uy+uz*uz); if(ul < 1e-6) ul = 1;
+    ux/=ul; uy/=ul; uz/=ul;
+    const r = bodyRadius(u)*(1 + 0.035*Math.sin(u*26 + t*0.7));
+    const ry2 = r*0.80;
+    const ir = 1/Math.max(r,0.01), iy = 1/Math.max(ry2,0.01);
+    for(let j=0;j<CRM;j++){
+      const th = j/CRM*TAU;
+      const ct = Math.cos(th), st = Math.sin(th);
+      const dx = sx*(r*ct) + ux*(ry2*st);
+      const dy = sy*(r*ct) + uy*(ry2*st);
+      const dz = sz*(r*ct) + uz*(ry2*st);
+      P[k] = c.x+dx; P[k+1] = c.y+dy; P[k+2] = c.z+dz;
+      let nx = sx*(ct*ir) + ux*(st*iy);
+      let ny = sy*(ct*ir) + uy*(st*iy);
+      let nz = sz*(ct*ir) + uz*(st*iy);
+      const nl = Math.sqrt(nx*nx+ny*ny+nz*nz) || 1;
+      N[k] = nx/nl; N[k+1] = ny/nl; N[k+2] = nz/nl;
+      k += 3;
+    }
+  }
+  crGeo.attributes.position.needsUpdate = true;
+  crGeo.attributes.normal.needsUpdate = true;
+
+  /* 頭部 */
+  crCenter(0.965, t, wake, _c0);
+  crCenter(1.0,   t, wake, _c1);
+  _hdir.copy(_c1).sub(_c0);
+  if(_hdir.lengthSq() < 1e-9) _hdir.set(0,0,1);
+  _hdir.normalize();
+  headGrp.position.copy(_c1);
+  _look.copy(_c1).addScaledVector(_hdir, 26);
+  const turn = sstep(35.0, 42.0, t);
+  if(turn > 0) _look.lerp(U.subPos.value, turn*0.55);
+  headGrp.lookAt(_look);
+  headGrp.rotation.z += Math.sin(t*0.6)*0.05*(0.3+wake);
+  jaw.rotation.x = 0.42*wake + 0.03*Math.sin(t*1.3);
+  const eo = eyeOpen;
+  lidTL.rotation.x = -1.05*eo; lidBL.rotation.x =  1.05*eo;
+  lidTR.rotation.x = -1.05*eo; lidBR.rotation.x =  1.05*eo;
+  eyeMat.uniforms.uOpen.value = eo;
+
+  const g = wake*(0.6+0.4*Math.sin(t*0.9));
+  crLight.position.copy(_c1).add(new THREE.Vector3(0,1,0));
+  crLight.intensity = 5200*Math.max(g,0);
+  const mg = Math.max(wake*0.85,0);
+  mouthMat.color.setRGB(0.03*mg, 0.55*mg, 0.95*mg);
+}
+
+/* ==================================================================
+   8. ソナーの圧力波
+   ================================================================== */
+const ping = new THREE.Mesh(
+  new THREE.SphereGeometry(1,44,28),
+  new THREE.ShaderMaterial({
+    uniforms:{ uTime:U.time, uInt:{value:0} },
+    vertexShader:`varying vec3 vN,vW;
+      void main(){ vec4 wp = modelMatrix*vec4(position,1.0); vW = wp.xyz;
+        vN = normalize(mat3(modelMatrix)*normal);
+        gl_Position = projectionMatrix*viewMatrix*wp; }`,
+    fragmentShader:`
+      uniform float uInt,uTime; varying vec3 vN,vW;
+      void main(){
+        vec3 N = normalize(vN);
+        vec3 V = normalize(cameraPosition - vW);
+        float f = 1.0 - abs(dot(N,V));
+        float rip = 0.65 + 0.35*sin(vW.y*0.55 + uTime*3.0);
+        gl_FragColor = vec4(vec3(0.35,0.85,1.0)*pow(f,3.0)*rip*uInt, 1.0);
+      }`,
+    transparent:true, depthWrite:false, blending:THREE.AdditiveBlending, side:THREE.DoubleSide
+  })
+);
+ping.frustumCulled = false; ping.visible = false;
+scene.add(ping);
+
+/* ==================================================================
+   9. 後処理（ブルーム + 階調・ヴィネット・グレイン）
+   ================================================================== */
+const GradeShader = {
+  uniforms:{
+    tDiffuse:{ value:null },
+    uTime:{ value:0 }, uFade:{ value:1 }, uExposure:{ value:1.55 },
+    uVig:{ value:0.60 }, uGrain:{ value:0.050 }, uAb:{ value:0.0026 }
+  },
+  vertexShader:`varying vec2 vUv;
+    void main(){ vUv = uv; gl_Position = projectionMatrix*modelViewMatrix*vec4(position,1.0); }`,
+  fragmentShader:`
+    uniform sampler2D tDiffuse;
+    uniform float uTime,uFade,uExposure,uVig,uGrain,uAb;
+    varying vec2 vUv;
+    float hash12(vec2 p){
+      vec3 p3 = fract(vec3(p.xyx)*0.1031);
+      p3 += dot(p3, p3.yzx + 33.33);
+      return fract((p3.x + p3.y)*p3.z);
+    }
+    vec3 aces(vec3 x){
+      const float a=2.51,b=0.03,c=2.43,d=0.59,e=0.14;
+      return clamp((x*(a*x+b))/(x*(c*x+d)+e), 0.0, 1.0);
+    }
+    vec3 lin2srgb(vec3 c){
+      c = max(c, vec3(0.0));
+      return mix(c*12.92, 1.055*pow(c, vec3(1.0/2.4)) - 0.055, step(vec3(0.0031308), c));
+    }
+    void main(){
+      vec2 uv = vUv;
+      vec2 cc = uv - 0.5;
+      float r2 = dot(cc,cc);
+      float k = uAb*(0.25 + r2*3.0);
+      vec3 col;
+      col.r = texture2D(tDiffuse, uv + cc*k).r;
+      col.g = texture2D(tDiffuse, uv).g;
+      col.b = texture2D(tDiffuse, uv - cc*k).b;
+      col *= uExposure;
+      col = aces(col);
+      float l = dot(col, vec3(0.2126,0.7152,0.0722));
+      vec3 tint = mix(vec3(0.90,1.0,1.10), vec3(1.03,1.0,0.97), smoothstep(0.30,0.9,l));
+      col *= tint;
+      col += vec3(0.0,0.010,0.022)*(1.0 - smoothstep(0.0,0.5,l));
+      col *= 1.0 - uVig*pow(clamp(r2*2.4,0.0,1.0), 1.6);
+      float g = hash12(gl_FragCoord.xy + vec2(uTime*37.0, uTime*17.0));
+      col += (g-0.5)*uGrain*(0.30 + 0.70*(1.0-l));
+      col *= uFade;
+      gl_FragColor = vec4(lin2srgb(clamp(col,0.0,1.0)), 1.0);
+    }`
+};
+
+const composer = new EffectComposer(renderer);
+composer.setPixelRatio(DPR);
+composer.setSize(window.innerWidth, window.innerHeight);
+composer.addPass(new RenderPass(scene, camera));
+const bloom = new UnrealBloomPass(new THREE.Vector2(window.innerWidth, window.innerHeight), 0.85, 0.72, 0.32);
+composer.addPass(bloom);
+const grade = new ShaderPass(GradeShader);
+composer.addPass(grade);
+
+/* ==================================================================
+   10. カメラ（カット割り）
+   ================================================================== */
+const subPos = new THREE.Vector3(), subDir = new THREE.Vector3(), _v1 = new THREE.Vector3(), _v2 = new THREE.Vector3();
+const camTarget = new THREE.Vector3();
+let subYaw = 0;
+
+function localCam(ox,oy,oz){
+  const cy = Math.cos(subYaw), sy = Math.sin(subYaw);
+  camera.position.set(
+    subPos.x + ox*cy + oz*sy,
+    subPos.y + oy,
+    subPos.z - ox*sy + oz*cy
+  );
+}
+
+const shots = [
+  { t0:0.0, t1:7.0, f(p,t){
+      const a = p*p*(3-2*p);
+      camera.position.set(
+        lerp(4,-1.5,a) + Math.sin(t*0.31)*0.9,
+        lerp(-13,-9,a) + Math.sin(t*0.23+1.0)*0.7,
+        lerp(27,19,a) + Math.cos(t*0.27)*0.9
+      );
+      camTarget.copy(subPos); camTarget.y += 1.2;
+      camera.fov = 44;
+    } },
+  { t0:7.0, t1:13.5, f(p,t){
+      const e = p*p*(3-2*p);
+      localCam(lerp(10.5,-8.5,e), lerp(3.2,1.3,e), lerp(9.5,-7.5,e));
+      camTarget.copy(subPos); camTarget.y += 0.3;
+      camera.fov = lerp(40,34,e);
+    } },
+  { t0:13.5, t1:19.0, f(p,t){
+      const e = p*p*(3-2*p);
+      camera.position.set(
+        hj.x + hSide.x*-10 + hTan.x*7 + Math.sin(t*0.4)*0.5,
+        hj.y - 1.2 + e*1.4,
+        hj.z + hSide.z*-10 + hTan.z*7 + Math.cos(t*0.35)*0.5
+      );
+      camTarget.copy(heroPos);
+      camTarget.y += 0.4 + e*0.6;
+      camera.fov = lerp(52,46,e);
+    } },
+  { t0:19.0, t1:25.5, f(p,t){
+      const e = p*p*(3-2*p);
+      localCam(lerp(3.0,1.6,e), lerp(3.3,2.5,e), lerp(-8.0,-5.0,e));
+      camTarget.copy(subPos).addScaledVector(subDir, 46);
+      camTarget.y += -3.0;
+      camera.fov = 46;
+    } },
+  { t0:25.5, t1:30.5, f(p,t){
+      const e = p*p*(3-2*p);
+      localCam(lerp(2.4,1.2,e), lerp(-3.3,-3.9,e), lerp(6.5,8.5,e));
+      camTarget.copy(subPos); camTarget.y += 0.7;
+      camera.fov = lerp(43,39,e);
+      camera.lookAt(camTarget);
+      camera.rotateZ(0.06*Math.sin(t*0.5) + 0.02);
+      return true;
+    } },
+  { t0:30.5, t1:36.0, f(p,t){
+      const e = p*p*(3-2*p);
+      camera.position.set(
+        lerp(92,80,e) + Math.sin(t*0.3)*0.8,
+        lerp(-2,-8,e),
+        lerp(34,20,e) + Math.cos(t*0.26)*0.8
+      );
+      camTarget.set(46, lerp(-14,-6,e), -38);
+      camera.fov = lerp(42,37,e);
+    } },
+  { t0:36.0, t1:50.0, f(p,t){
+      const e = 1.0 - Math.pow(1.0-p, 2.1);
+      camera.position.set(
+        lerp(70,116,e) + Math.sin(t*0.27)*0.9,
+        lerp(-11,34,e) + Math.sin(t*0.21+2.0)*0.7,
+        lerp(2,58,e) + Math.cos(t*0.24)*0.9
+      );
+      crCenter(0.98, t, U.wakeGlow.value, _v1);
+      camTarget.lerpVectors(_v1, _v2.set(38,-22,-70), e*0.75);
+      camera.fov = lerp(40,52,e);
+    } }
+];
+
+function setCamera(t){
+  let sh = shots[shots.length-1], p = 1;
+  for(let i=0;i<shots.length;i++){
+    if(t < shots[i].t1){ sh = shots[i]; p = clamp((t-sh.t0)/((sh.t1-sh.t0)||1),0,1); break; }
+  }
+  const early = sh.f(p,t);
+  if(!early){
+    camera.lookAt(camTarget);
+  }
+  /* 潜航艇カメラの微振動 */
+  const amt = 1.0;
+  camera.position.x += (Math.sin(t*1.7)*0.30 + Math.sin(t*3.9+1.0)*0.12)*amt;
+  camera.position.y += (Math.cos(t*1.31)*0.26 + Math.sin(t*2.7+2.0)*0.10)*amt;
+  camera.position.z += Math.sin(t*1.13+0.5)*0.26*amt;
+  camera.updateProjectionMatrix();
+  U.pointScale.value = renderer.domElement.height / (2*Math.tan(camera.fov*Math.PI/360));
+}
+
+/* ==================================================================
+   11. 更新
+   ================================================================== */
+const PING_T0 = 29.0, PING_SPD = 22.0;
+
+function update(t){
+  U.time.value = t;
+
+  /* --- 状態量 --- */
+  const wake = sstep(34.0, 40.5, t);
+  const eyeOpen = sstep(33.3, 34.6, t);
+  U.wakeGlow.value = sstep(34.3, 35.6, t);
+  const pr = (t > PING_T0) ? (t - PING_T0)*PING_SPD : -9999;
+  U.pulseR.value = pr;
+  U.pulsePow.value = (pr > 0) ? 1.7*(1 - sstep(95,155,pr)) : 0;
+
+  /* --- 潜水艇 --- */
+  subCurve.getPointAt(subU(t), subPos);
+  subCurve.getPointAt(Math.min(subU(t)+0.012, 1.0), _v1);
+  subDir.copy(_v1).sub(subPos).normalize();
+  subPos.y += Math.sin(t*0.5)*0.35 + Math.sin(t*0.83+1.3)*0.16;
+  subPos.x += Math.sin(t*0.31)*0.22;
+  const shk = sstep(33.0,34.8,t)*(1.0 - sstep(46.0,49.0,t));
+  if(shk > 0){
+    subPos.x += Math.sin(t*41.0)*0.055*shk;
+    subPos.y += Math.sin(t*33.0+1.0)*0.055*shk;
+    subPos.z += Math.sin(t*27.0+2.0)*0.055*shk;
+  }
+  sub.position.copy(subPos);
+  U.subPos.value.copy(subPos);
+
+  _v2.copy(subPos).addScaledVector(subDir, 30);
+  const turn = sstep(31.5, 43.0, t);
+  if(turn > 0){
+    crCenter(1.0, t, wake, _v1);
+    _v1.lerp(subPos, 0.0);
+    _v1.sub(subPos);
+    const L = _v1.length() || 1;
+    _v1.multiplyScalar(30/L);
+    _v1.add(subPos);
+    _v2.lerp(_v1, turn);
+  }
+  sub.lookAt(_v2);
+  sub.rotateZ(Math.sin(t*0.4)*0.05 + shk*0.02*Math.sin(t*9.0));
+  subYaw = Math.atan2(subDir.x, subDir.z);
+  U.beamDir.value.set(0,0,1).applyQuaternion(sub.quaternion);
+
+  sub.userData.prop.rotation.z = t*7.5;
+  sub.userData.strobe.emissiveIntensity = (Math.sin(t*6.0) > 0.86) ? 9 : 0;
+
+  let flick = 1.0;
+  const fw = sstep(32.0,33.6,t)*(1.0 - sstep(45.0,48.0,t));
+  if(fw > 0){
+    const n = Math.sin(t*47.0)*Math.sin(t*31.0+1.7)*Math.sin(t*13.0+0.4);
+    flick = 1.0 - fw*0.5*clamp((n-0.12)*3.2, 0, 1);
+  }
+  spot.intensity = 4200*flick;
+  lampFill.intensity = 90*flick;
+  beamOuter.material.uniforms.uInt.value = 0.42*flick;
+  beamInner.material.uniforms.uInt.value = 0.85*flick;
+
+  {
+    const P = bub.pos, A = bub.al;
+    for(let i=0;i<bub.rec.length;i++){
+      const b = bub.rec[i];
+      const age = ((t/b.life + b.ph) % 1.0)*b.life;
+      const k = age/b.life;
+      P[i*3  ] = b.ox + Math.sin(age*2.1 + b.ph*17.0)*b.sw*k*2.2;
+      P[i*3+1] = b.oy + age*b.rise;
+      P[i*3+2] = b.oz - age*4.6;
+      A[i] = Math.min(1.0, k*7.0)*(1.0 - sstep(0.55,1.0,k))*0.85;
+    }
+    bub.g.attributes.position.needsUpdate = true;
+    bub.g.attributes.aA.needsUpdate = true;
+  }
+
+  /* --- 生物 --- */
+  for(const j of jellies) j.update(t);
+  siph.update(t);
+  updateCreature(t, wake, eyeOpen);
+
+  /* --- ソナー波 --- */
+  if(pr > 0.5 && pr < 175){
+    ping.visible = true;
+    ping.position.copy(subPos);
+    ping.scale.setScalar(pr);
+    ping.material.uniforms.uInt.value = 1.1*(1 - sstep(80,170,pr))*sstep(0.5,6.0,pr);
+  } else {
+    ping.visible = false;
+  }
+
+  /* --- カメラ / 後処理 --- */
+  setCamera(t);
+  U.camPos.value.copy(camera.position);
+
+  let fade = sstep(0.0,1.5,t)*(1.0 - sstep(47.4,49.6,t));
+  const flash = Math.exp(-Math.pow((t-33.35)/0.16,2.0))*0.55;
+  grade.uniforms.uTime.value = t;
+  grade.uniforms.uFade.value = fade;
+  grade.uniforms.uExposure.value = 1.55 + flash;
+  bloom.strength = 0.85 + flash*0.5;
+}
+
+/* ==================================================================
+   12. ループ
+   ================================================================== */
+function onResize(){
+  const w = Math.max(1, window.innerWidth), h = Math.max(1, window.innerHeight);
+  renderer.setSize(w, h);
+  composer.setPixelRatio(DPR);
+  composer.setSize(w, h);
+  camera.aspect = w/h;
+  camera.updateProjectionMatrix();
+}
+window.addEventListener('resize', onResize);
+onResize();
+
+const T_START = performance.now();
+function frame(){
+  requestAnimationFrame(frame);
+  const t = ((performance.now() - T_START)/1000) % LOOP;
+  update(t);
+  composer.render();
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

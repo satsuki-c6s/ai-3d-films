@@ -1,0 +1,672 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  html, body { margin: 0; padding: 0; overflow: hidden; background: #000; }
+  canvas { display: block; }
+</style>
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
+  }
+}
+</script>
+</head>
+<body>
+<script type="module">
+import * as THREE from 'three';
+import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
+import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
+
+const DURATION = 50;
+
+let _seed = 987654321;
+function sRand() { _seed = (_seed * 16807) % 2147483647; return (_seed - 1) / 2147483646; }
+function clamp01(x) { return Math.max(0, Math.min(1, x)); }
+function smooth01(x) { x = clamp01(x); return x * x * (3 - 2 * x); }
+function lerp(a, b, t) { return a + (b - a) * t; }
+
+function sampleVecKeys(keys, t, out) {
+  if (t <= keys[0][0]) { out.set(keys[0][1][0], keys[0][1][1], keys[0][1][2]); return out; }
+  for (let i = 0; i < keys.length - 1; i++) {
+    const a = keys[i], b = keys[i + 1];
+    if (t <= b[0]) {
+      let u = (t - a[0]) / Math.max(0.0001, b[0] - a[0]);
+      u = u * u * (3 - 2 * u);
+      out.set(lerp(a[1][0], b[1][0], u), lerp(a[1][1], b[1][1], u), lerp(a[1][2], b[1][2], u));
+      return out;
+    }
+  }
+  const l = keys[keys.length - 1];
+  out.set(l[1][0], l[1][1], l[1][2]);
+  return out;
+}
+
+function heightAt(x, z) {
+  let h = Math.sin(x * 0.08) * Math.cos(z * 0.07) * 1.15
+        + Math.sin(x * 0.23 + z * 0.17) * 0.42
+        + Math.sin(x * 0.51) * Math.cos(z * 0.44) * 0.14;
+  const d = Math.hypot(x - 14, z + 16);
+  h -= 1.7 * Math.exp(-(d * d) / 95.0);
+  const d2 = Math.hypot(x + 24, z + 20);
+  h += 2.6 * Math.exp(-(d2 * d2) / 65.0);
+  const d3 = Math.hypot(x - 34, z - 8);
+  h += 1.8 * Math.exp(-(d3 * d3) / 55.0);
+  return h - 0.4;
+}
+
+const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
+renderer.setSize(window.innerWidth, window.innerHeight);
+renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.15;
+document.body.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x020811);
+scene.fog = new THREE.FogExp2(0x03101d, 0.034);
+
+const camera = new THREE.PerspectiveCamera(55, window.innerWidth / window.innerHeight, 0.1, 220);
+camera.position.set(-34, 4.5, 18);
+
+scene.add(new THREE.AmbientLight(0x16324e, 0.85));
+const hemi = new THREE.HemisphereLight(0x244a66, 0x04101a, 0.55);
+scene.add(hemi);
+const dirLight = new THREE.DirectionalLight(0x3a6a8a, 0.35);
+dirLight.position.set(-5, 22, 6);
+scene.add(dirLight);
+
+// ---------- Seafloor ----------
+{
+  const geo = new THREE.PlaneGeometry(170, 170, 140, 140);
+  geo.rotateX(-Math.PI / 2);
+  const pos = geo.attributes.position;
+  const colors = new Float32Array(pos.count * 3);
+  const cA = new THREE.Color(0x0a1e29), cB = new THREE.Color(0x1d3a44), cC = new THREE.Color(0x2a4a4a);
+  for (let i = 0; i < pos.count; i++) {
+    const x = pos.getX(i), z = pos.getZ(i);
+    const y = heightAt(x, z);
+    pos.setY(i, y);
+    const n = 0.5 + 0.5 * Math.sin(x * 1.7 + z * 2.3) * Math.cos(x * 0.6 - z * 1.1);
+    const c = cA.clone().lerp(cB, clamp01((y + 1.5) / 3.2)).lerp(cC, n * 0.22);
+    colors[i * 3] = c.r; colors[i * 3 + 1] = c.g; colors[i * 3 + 2] = c.b;
+  }
+  geo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+  geo.computeVertexNormals();
+  const mat = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 1, metalness: 0.02 });
+  scene.add(new THREE.Mesh(geo, mat));
+}
+
+// ---------- Rocks ----------
+const rockMat = new THREE.MeshStandardMaterial({ color: 0x223843, roughness: 1, metalness: 0.05 });
+const rockGeo = new THREE.IcosahedronGeometry(1, 0);
+for (let i = 0; i < 58; i++) {
+  const x = -45 + sRand() * 95, z = -35 + sRand() * 70;
+  if (Math.hypot(x - 14, z + 16) < 7 && sRand() > 0.3) continue;
+  const m = new THREE.Mesh(rockGeo, rockMat);
+  const s = 0.4 + sRand() * sRand() * 3.2;
+  m.position.set(x, heightAt(x, z) + s * 0.28, z);
+  m.scale.set(s * (0.7 + sRand() * 0.8), s * (0.55 + sRand() * 0.6), s * (0.7 + sRand() * 0.8));
+  m.rotation.set(sRand() * 3, sRand() * 3, sRand() * 3);
+  scene.add(m);
+}
+// background pillars
+for (let i = 0; i < 7; i++) {
+  const x = -42 + i * 14 + sRand() * 4, z = -26 - sRand() * 6;
+  const m = new THREE.Mesh(rockGeo, rockMat);
+  m.position.set(x, heightAt(x, z) + 2.2, z);
+  m.scale.set(2.2 + sRand() * 1.6, 4.5 + sRand() * 3.5, 2.2 + sRand() * 1.6);
+  scene.add(m);
+}
+
+// ---------- Glowing corals / crystals ----------
+const coralMatA = new THREE.MeshStandardMaterial({ color: 0x06222b, emissive: 0x19d8d0, emissiveIntensity: 1.2, roughness: 0.4 });
+const coralMatB = new THREE.MeshStandardMaterial({ color: 0x1a0a2a, emissive: 0x9a4dff, emissiveIntensity: 1.1, roughness: 0.4 });
+const crystalMat = new THREE.MeshStandardMaterial({ color: 0x0a2a33, emissive: 0x22e6ff, emissiveIntensity: 0.25, roughness: 0.15, metalness: 0.3 });
+const coneGeo = new THREE.ConeGeometry(0.16, 0.7, 7);
+const orbGeo = new THREE.SphereGeometry(0.13, 10, 8);
+for (let i = 0; i < 46; i++) {
+  const x = -38 + sRand() * 85, z = -30 + sRand() * 58;
+  const mat = sRand() > 0.55 ? coralMatA : coralMatB;
+  const g = new THREE.Group();
+  const c = new THREE.Mesh(coneGeo, mat); c.position.y = 0.3; g.add(c);
+  const o = new THREE.Mesh(orbGeo, mat); o.position.set(0, 0.72, 0); g.add(o);
+  const sc = 0.6 + sRand() * 1.6;
+  g.scale.setScalar(sc);
+  g.position.set(x, heightAt(x, z) + 0.05, z);
+  scene.add(g);
+}
+for (let i = 0; i < 9; i++) {
+  const x = 17 + (sRand() - 0.5) * 9, z = -19 + (sRand() - 0.5) * 9;
+  const m = new THREE.Mesh(new THREE.OctahedronGeometry(0.5 + sRand() * 0.6, 0), crystalMat);
+  m.position.set(x, heightAt(x, z) + 0.9 + sRand() * 0.8, z);
+  m.scale.y = 2.2 + sRand() * 1.6;
+  m.rotation.set(sRand() * 0.5, sRand() * 3, sRand() * 0.5);
+  scene.add(m);
+}
+
+// ---------- Submersible ----------
+const sub = new THREE.Group();
+scene.add(sub);
+const hullMat = new THREE.MeshStandardMaterial({ color: 0xd86a1e, roughness: 0.38, metalness: 0.35 });
+const darkMat = new THREE.MeshStandardMaterial({ color: 0x1c262c, roughness: 0.6, metalness: 0.5 });
+const whiteMat = new THREE.MeshStandardMaterial({ color: 0xd8e2e6, roughness: 0.35, metalness: 0.2 });
+{
+  const hull = new THREE.Mesh(new THREE.SphereGeometry(1, 36, 26), hullMat);
+  hull.scale.set(1.05, 0.85, 1.55); sub.add(hull);
+  const canopy = new THREE.Mesh(new THREE.SphereGeometry(0.68, 28, 20),
+    new THREE.MeshStandardMaterial({ color: 0x9fd8ff, transparent: true, opacity: 0.32, roughness: 0.08, metalness: 0.1, emissive: 0x113344, emissiveIntensity: 0.5 }));
+  canopy.position.set(0, 0.28, 0.88); canopy.scale.set(1, 0.85, 1.05); sub.add(canopy);
+  const pilot = new THREE.Mesh(new THREE.SphereGeometry(0.34, 14, 10), new THREE.MeshStandardMaterial({ color: 0x101418, roughness: 0.7 }));
+  pilot.position.set(0, 0.28, 0.9); sub.add(pilot);
+  const ring = new THREE.Mesh(new THREE.TorusGeometry(1.12, 0.06, 10, 32), darkMat);
+  ring.position.z = 0.15; sub.add(ring);
+  const stripe = new THREE.Mesh(new THREE.TorusGeometry(1.06, 0.045, 8, 32), whiteMat);
+  stripe.position.z = -0.7; stripe.scale.set(1, 0.82, 1); sub.add(stripe);
+  for (const sx of [-1, 1]) {
+    const skid = new THREE.Mesh(new THREE.BoxGeometry(0.13, 0.13, 2.3), darkMat);
+    skid.position.set(sx * 0.82, -1.02, 0); sub.add(skid);
+    for (const lz of [-0.85, 0.85]) {
+      const leg = new THREE.Mesh(new THREE.CylinderGeometry(0.06, 0.06, 0.45, 8), darkMat);
+      leg.position.set(sx * 0.82, -0.82, lz); sub.add(leg);
+    }
+    const thr = new THREE.Mesh(new THREE.CylinderGeometry(0.3, 0.3, 0.5, 16), darkMat);
+    thr.rotation.x = Math.PI / 2; thr.position.set(sx * 0.98, 0, -1.32); sub.add(thr);
+    const lens = new THREE.Mesh(new THREE.SphereGeometry(0.15, 14, 10),
+      new THREE.MeshStandardMaterial({ color: 0xffffff, emissive: 0xbfefff, emissiveIntensity: 5, roughness: 0.2 }));
+    lens.position.set(sx * 0.55, -0.16, 1.48); sub.add(lens);
+    const housing = new THREE.Mesh(new THREE.CylinderGeometry(0.17, 0.2, 0.3, 12), darkMat);
+    housing.rotation.x = Math.PI / 2; housing.position.set(sx * 0.55, -0.16, 1.32); sub.add(housing);
+  }
+  const fin = new THREE.Mesh(new THREE.BoxGeometry(0.08, 0.75, 0.6), hullMat);
+  fin.position.set(0, 0.65, -1.45); fin.rotation.x = -0.35; sub.add(fin);
+  const arm = new THREE.Mesh(new THREE.CylinderGeometry(0.07, 0.07, 1.15, 10), whiteMat);
+  arm.position.set(-0.45, -0.75, 1.25); arm.rotation.x = 0.9; sub.add(arm);
+  const claw = new THREE.Mesh(new THREE.SphereGeometry(0.14, 10, 8), darkMat);
+  claw.position.set(-0.45, -0.85, 1.75); sub.add(claw);
+}
+const props = [];
+for (const sx of [-1, 1]) {
+  const pg = new THREE.Group(); pg.position.set(sx * 0.98, 0, -1.62);
+  const b1 = new THREE.Mesh(new THREE.BoxGeometry(0.06, 0.72, 0.04), whiteMat); pg.add(b1);
+  const b2 = new THREE.Mesh(new THREE.BoxGeometry(0.72, 0.06, 0.04), whiteMat); pg.add(b2);
+  sub.add(pg); props.push(pg);
+}
+const spot = new THREE.SpotLight(0xbfeaff, 900, 72, 0.56, 0.7, 1.25);
+spot.position.set(0, -0.1, 1.4);
+sub.add(spot);
+spot.target.position.set(0, -0.25, 14);
+sub.add(spot.target);
+const subPoint = new THREE.PointLight(0x9fd0ff, 38, 13, 2);
+subPoint.position.set(0, 0.3, 0.6); sub.add(subPoint);
+
+const coneShader = {
+  uniforms: { uTime: { value: 0 }, uIntensity: { value: 1 } },
+  vertexShader: `varying float vZ; void main(){ vZ = position.z / 14.0; gl_Position = projectionMatrix * modelViewMatrix * vec4(position,1.0); }`,
+  fragmentShader: `uniform float uTime; uniform float uIntensity; varying float vZ;
+    void main(){ float a = pow(max(0.0, 1.0 - vZ), 2.1) * 0.20 * uIntensity; gl_FragColor = vec4(vec3(0.55,0.85,1.0), a); }`
+};
+const coneGeoLight = new THREE.ConeGeometry(3.4, 14, 32, 1, true);
+coneGeoLight.rotateX(-Math.PI / 2); coneGeoLight.translate(0, 0, 7);
+const coneMats = [];
+for (const sx of [-1, 1]) {
+  const m = new THREE.ShaderMaterial({ ...coneShader, uniforms: { uTime: { value: 0 }, uIntensity: { value: 1 } }, transparent: true, blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide });
+  coneMats.push(m);
+  const mesh = new THREE.Mesh(coneGeoLight, m);
+  mesh.position.set(sx * 0.55, -0.16, 1.4); sub.add(mesh);
+}
+
+// ---------- Bubbles ----------
+const BUB_N = 70;
+const bubPos = new Float32Array(BUB_N * 3);
+const bubSeeds = [];
+for (let i = 0; i < BUB_N; i++) bubSeeds.push({ o: sRand() * 2.2, side: (sRand() - 0.5) * 0.7, ph: sRand() * 6.28 });
+const bubGeo = new THREE.BufferGeometry();
+bubGeo.setAttribute('position', new THREE.BufferAttribute(bubPos, 3));
+const bubbles = new THREE.Points(bubGeo, new THREE.PointsMaterial({ color: 0xd8ffff, size: 0.11, transparent: true, opacity: 0.45, depthWrite: false }));
+bubbles.frustumCulled = false; scene.add(bubbles);
+
+// ---------- Marine snow ----------
+const SNOW_N = 2400;
+const snowPos = new Float32Array(SNOW_N * 3);
+const snowBase = [];
+for (let i = 0; i < SNOW_N; i++) snowBase.push({ x: -45 + sRand() * 90, y: sRand() * 15, z: -35 + sRand() * 70, ph: sRand() * 6.28 });
+const snowGeo = new THREE.BufferGeometry();
+snowGeo.setAttribute('position', new THREE.BufferAttribute(snowPos, 3));
+const snow = new THREE.Points(snowGeo, new THREE.PointsMaterial({ color: 0xaaccee, size: 0.055, transparent: true, opacity: 0.55, depthWrite: false }));
+snow.frustumCulled = false; scene.add(snow);
+
+// ---------- Bioluminescent plankton ----------
+const PLANK_N = 1300;
+const plankGeo = new THREE.BufferGeometry();
+{
+  const p = new Float32Array(PLANK_N * 3), ph = new Float32Array(PLANK_N), sz = new Float32Array(PLANK_N);
+  for (let i = 0; i < PLANK_N; i++) {
+    p[i * 3] = -42 + sRand() * 85; p[i * 3 + 1] = 0.4 + sRand() * 12; p[i * 3 + 2] = -32 + sRand() * 62;
+    ph[i] = sRand(); sz[i] = 1.2 + sRand() * 2.4;
+  }
+  plankGeo.setAttribute('position', new THREE.BufferAttribute(p, 3));
+  plankGeo.setAttribute('aPhase', new THREE.BufferAttribute(ph, 1));
+  plankGeo.setAttribute('aSize', new THREE.BufferAttribute(sz, 1));
+}
+const plankMat = new THREE.ShaderMaterial({
+  uniforms: { uTime: { value: 0 }, uLightPos: { value: new THREE.Vector3() } },
+  vertexShader: `
+    attribute float aPhase; attribute float aSize;
+    uniform float uTime; uniform vec3 uLightPos;
+    varying float vAlpha; varying float vTw;
+    void main(){
+      vec3 p = position;
+      p.y += sin(uTime * 0.35 + aPhase * 40.0) * 0.55;
+      p.x += cos(uTime * 0.22 + aPhase * 30.0) * 0.35;
+      vec4 mv = modelViewMatrix * vec4(p, 1.0);
+      float tw = 0.5 + 0.5 * sin(uTime * (1.1 + aPhase * 1.4) + aPhase * 43.0);
+      float d = distance(p, uLightPos);
+      float boost = exp(-d * 0.16) * 3.0;
+      vAlpha = (0.22 + 0.78 * tw) * (0.35 + boost);
+      vTw = tw;
+      gl_PointSize = aSize * (280.0 / max(1.0, -mv.z)) * (0.7 + 0.6 * tw);
+      gl_Position = projectionMatrix * mv;
+    }`,
+  fragmentShader: `
+    varying float vAlpha; varying float vTw;
+    void main(){
+      float dist = length(gl_PointCoord - 0.5);
+      if (dist > 0.5) discard;
+      float a = smoothstep(0.5, 0.0, dist) * vAlpha;
+      vec3 col = mix(vec3(0.15, 0.85, 1.0), vec3(0.65, 1.0, 1.0), vTw);
+      gl_FragColor = vec4(col, a * 0.9);
+    }`,
+  transparent: true, blending: THREE.AdditiveBlending, depthWrite: false
+});
+const plankton = new THREE.Points(plankGeo, plankMat);
+plankton.frustumCulled = false; scene.add(plankton);
+
+// ---------- Jellyfish ----------
+const jellies = [];
+function makeJellyfish(colorHex, x, y, z, scale) {
+  const g = new THREE.Group();
+  const mat = new THREE.MeshStandardMaterial({ color: colorHex, emissive: colorHex, emissiveIntensity: 1.25, transparent: true, opacity: 0.55, roughness: 0.2, side: THREE.DoubleSide, depthWrite: false });
+  const bell = new THREE.Mesh(new THREE.SphereGeometry(0.62, 26, 16, 0, Math.PI * 2, 0, Math.PI / 2), mat);
+  g.add(bell);
+  const core = new THREE.Mesh(new THREE.SphereGeometry(0.26, 14, 10),
+    new THREE.MeshStandardMaterial({ color: 0xffffff, emissive: colorHex, emissiveIntensity: 3.2 }));
+  core.position.y = 0.22; g.add(core);
+  const tents = [];
+  const tGeo = new THREE.CylinderGeometry(0.018, 0.004, 1.35, 6); tGeo.translate(0, -0.67, 0);
+  for (let i = 0; i < 6; i++) {
+    const a = (i / 6) * Math.PI * 2;
+    const t = new THREE.Mesh(tGeo, new THREE.MeshStandardMaterial({ color: colorHex, emissive: colorHex, emissiveIntensity: 1.6, transparent: true, opacity: 0.8 }));
+    t.position.set(Math.cos(a) * 0.38, -0.05, Math.sin(a) * 0.38);
+    g.add(t); tents.push(t);
+  }
+  g.position.set(x, y, z); g.scale.setScalar(scale);
+  scene.add(g);
+  jellies.push({ g, bell, core, tents, bx: x, by: y, bz: z, ph: sRand() * 6.28, sc: scale });
+}
+makeJellyfish(0xff6ad5, -6, 4.6, 2, 1.15); makeJellyfish(0x37e6ff, -3.5, 5.4, -3, 0.9);
+makeJellyfish(0x8affd1, -1, 3.6, 3.5, 1.0); makeJellyfish(0xff6ad5, 2.5, 5.0, -1, 1.25);
+makeJellyfish(0x37e6ff, 5, 4.2, 3, 0.85); makeJellyfish(0xb98aff, -8, 5.8, -1, 1.05);
+makeJellyfish(0x37e6ff, -4, 3.2, -5, 0.8); makeJellyfish(0xff9a5a, 0.5, 6.0, -5, 1.1);
+makeJellyfish(0x8affd1, 7, 5.6, -6, 0.95); makeJellyfish(0xff6ad5, -10, 4.4, 4, 1.3);
+
+// ---------- Fish school ----------
+const FISH_N = 140;
+const fishGeo = new THREE.ConeGeometry(0.13, 0.62, 7);
+fishGeo.rotateX(Math.PI / 2); fishGeo.scale(1, 0.55, 1);
+const fishMat = new THREE.MeshStandardMaterial({ color: 0x10384a, emissive: 0x2fc8ff, emissiveIntensity: 0.95, roughness: 0.4 });
+const fishMesh = new THREE.InstancedMesh(fishGeo, fishMat, FISH_N);
+fishMesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+scene.add(fishMesh);
+const dummy = new THREE.Object3D();
+const fishPhases = [];
+for (let i = 0; i < FISH_N; i++) fishPhases.push({ ph: i * 2.39996, r: 2.0 + (i % 6) * 0.65 + sRand() * 0.4, sp: 0.55 + sRand() * 0.35 });
+
+// ---------- Giant Leviathan ----------
+function makeSkinTexture() {
+  const cv = document.createElement('canvas'); cv.width = 512; cv.height = 512;
+  const ctx = cv.getContext('2d');
+  ctx.fillStyle = '#33525a'; ctx.fillRect(0, 0, 512, 512);
+  for (let i = 0; i < 260; i++) {
+    ctx.fillStyle = sRand() > 0.5 ? 'rgba(18,38,44,0.35)' : 'rgba(95,130,135,0.25)';
+    ctx.beginPath();
+    ctx.ellipse(sRand() * 512, sRand() * 512, 12 + sRand() * 55, 8 + sRand() * 30, sRand() * 3, 0, 6.29);
+    ctx.fill();
+  }
+  for (let i = 0; i < 1400; i++) {
+    ctx.fillStyle = sRand() > 0.5 ? 'rgba(160,200,200,0.16)' : 'rgba(0,0,0,0.2)';
+    ctx.fillRect(sRand() * 512, sRand() * 512, 2, 2);
+  }
+  const tex = new THREE.CanvasTexture(cv);
+  tex.wrapS = tex.wrapT = THREE.RepeatWrapping; tex.repeat.set(2, 2);
+  return tex;
+}
+const skinTex = makeSkinTexture();
+const skinMat = new THREE.MeshStandardMaterial({ map: skinTex, color: 0x9fb8b8, roughness: 0.82, metalness: 0.05 });
+const skinDark = new THREE.MeshStandardMaterial({ map: skinTex, color: 0x5a7778, roughness: 0.9 });
+const bioMat = new THREE.MeshStandardMaterial({ color: 0x062a30, emissive: 0x26e8ff, emissiveIntensity: 0.55, roughness: 0.3 });
+const eyeMat = new THREE.MeshStandardMaterial({ color: 0x1a0e00, emissive: 0xff9a22, emissiveIntensity: 0.15, roughness: 0.12 });
+const mouthMat = new THREE.MeshStandardMaterial({ color: 0x201005, emissive: 0xff7733, emissiveIntensity: 0.0 });
+
+function createTaperedTube(points, r0, r1, segments, radial) {
+  const curve = new THREE.CatmullRomCurve3(points);
+  const frames = curve.computeFrenetFrames(segments, false);
+  const positions = [], indices = [];
+  for (let i = 0; i <= segments; i++) {
+    const u = i / segments;
+    const p = curve.getPoint(u);
+    const r = lerp(r0, r1, u);
+    const N = frames.normals[i], B = frames.binormals[i];
+    for (let j = 0; j <= radial; j++) {
+      const a = (j / radial) * Math.PI * 2;
+      const dx = N.x * Math.cos(a) + B.x * Math.sin(a);
+      const dy = N.y * Math.cos(a) + B.y * Math.sin(a);
+      const dz = N.z * Math.cos(a) + B.z * Math.sin(a);
+      positions.push(p.x + dx * r, p.y + dy * r, p.z + dz * r);
+    }
+  }
+  for (let i = 0; i < segments; i++) for (let j = 0; j < radial; j++) {
+    const a = i * (radial + 1) + j, b = a + radial + 1;
+    indices.push(a, b, a + 1, b, b + 1, a + 1);
+  }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+  g.setIndex(indices); g.computeVertexNormals();
+  return g;
+}
+
+const giant = new THREE.Group();
+giant.position.set(14, 0, -16);
+scene.add(giant);
+
+const torso = new THREE.Mesh(new THREE.SphereGeometry(1, 42, 30), skinMat);
+torso.position.set(2, 1.7, 0); torso.scale.set(6.0, 3.1, 4.5);
+giant.add(torso);
+const tail = new THREE.Mesh(createTaperedTube(
+  [new THREE.Vector3(6.5, 1.6, 0), new THREE.Vector3(10, 1.1, 1.6), new THREE.Vector3(12.8, 1.5, 3.4), new THREE.Vector3(15.5, 2.1, 5.0)], 2.1, 0.08, 28, 14), skinMat);
+giant.add(tail);
+// dorsal ridge
+for (let i = 0; i < 7; i++) {
+  const finC = new THREE.Mesh(new THREE.ConeGeometry(0.55 - i * 0.05, 1.5 - i * 0.12, 5), skinDark);
+  finC.position.set(5.5 - i * 1.25, 4.1 - Math.abs(i - 3) * 0.1, (i % 2 ? 0.35 : -0.35));
+  finC.rotation.z = 0.35; giant.add(finC);
+}
+// bioluminescent spots on torso
+const spotGeo = new THREE.SphereGeometry(0.11, 10, 8);
+for (let i = 0; i < 58; i++) {
+  const th = sRand() * Math.PI * 2, phi = Math.acos(2 * sRand() - 1);
+  const px = 2 + Math.sin(phi) * Math.cos(th) * 6.0, py = 1.7 + Math.cos(phi) * 3.1, pz = Math.sin(phi) * Math.sin(th) * 4.5;
+  const m = new THREE.Mesh(spotGeo, bioMat); m.position.set(px, py, pz); m.scale.setScalar(0.7 + sRand()); giant.add(m);
+}
+
+const headGroup = new THREE.Group();
+headGroup.position.set(-3.8, 1.5, 0);
+giant.add(headGroup);
+const headMesh = new THREE.Mesh(new THREE.SphereGeometry(1, 36, 26), skinMat);
+headMesh.position.set(-1.15, 0.1, 0); headMesh.scale.set(2.35, 1.35, 1.7); headGroup.add(headMesh);
+const snout = new THREE.Mesh(new THREE.ConeGeometry(0.95, 1.8, 20), skinMat);
+snout.geometry.rotateZ(Math.PI / 2); snout.position.set(-2.7, -0.05, 0); snout.scale.set(1, 1, 1.35); headGroup.add(snout);
+const browL = new THREE.Mesh(new THREE.SphereGeometry(0.55, 14, 10), skinDark); browL.position.set(-1.9, 0.55, 0.95); headGroup.add(browL);
+const browR = browL.clone(); browR.position.z = -0.95; headGroup.add(browR);
+const jawGroup = new THREE.Group(); jawGroup.position.set(-1.9, -0.55, 0); headGroup.add(jawGroup);
+const jawMesh = new THREE.Mesh(new THREE.SphereGeometry(1, 24, 16), skinDark);
+jawMesh.position.set(-0.85, -0.18, 0); jawMesh.scale.set(1.9, 0.5, 1.25); jawGroup.add(jawMesh);
+const mouthGlow = new THREE.Mesh(new THREE.PlaneGeometry(2.4, 1.1), mouthMat);
+mouthGlow.position.set(-2.1, -0.35, 0); mouthGlow.rotation.y = -Math.PI / 2; headGroup.add(mouthGlow);
+
+const eyelids = [];
+for (const sz of [1, -1]) {
+  const eyeGroup = new THREE.Group(); eyeGroup.position.set(-2.05, 0.32, sz * 0.92); headGroup.add(eyeGroup);
+  const iris = new THREE.Mesh(new THREE.SphereGeometry(0.32, 18, 14), eyeMat); eyeGroup.add(iris);
+  const pupil = new THREE.Mesh(new THREE.SphereGeometry(0.15, 12, 10), new THREE.MeshStandardMaterial({ color: 0x000000, roughness: 0.1 }));
+  pupil.position.x = -0.27; pupil.scale.set(0.45, 1, 1); eyeGroup.add(pupil);
+  const lid = new THREE.Mesh(new THREE.SphereGeometry(0.38, 18, 14), skinDark);
+  lid.scale.set(1, 0.78, 1); eyeGroup.add(lid); eyelids.push(lid);
+  const spotH = new THREE.Mesh(spotGeo, bioMat); spotH.position.set(-0.2, 0.5, sz * 0.3); headGroup.add(spotH);
+  // whiskers
+  const wCurve = new THREE.CatmullRomCurve3([
+    new THREE.Vector3(-2.2, 0.1, sz * 1.0), new THREE.Vector3(-1.2, -0.25, sz * 2.0),
+    new THREE.Vector3(0.5, -0.4, sz * 3.0), new THREE.Vector3(2.2, -0.1, sz * 3.6)
+  ]);
+  const whisk = new THREE.Mesh(new THREE.TubeGeometry(wCurve, 20, 0.045, 6), skinDark);
+  headGroup.add(whisk);
+}
+// pectoral fins
+const finShape = new THREE.Shape();
+finShape.moveTo(0, 0); finShape.quadraticCurveTo(1.2, 0.75, 2.7, 0.35); finShape.quadraticCurveTo(2.0, -0.35, 0, -0.45); finShape.lineTo(0, 0);
+const finGeo = new THREE.ShapeGeometry(finShape);
+const pectFins = [];
+for (const sz of [1, -1]) {
+  const holder = new THREE.Group(); holder.position.set(-2.2, -0.55, sz * 1.25);
+  const f = new THREE.Mesh(finGeo, new THREE.MeshStandardMaterial({ map: skinTex, color: 0x6a8a8a, roughness: 0.85, side: THREE.DoubleSide }));
+  f.rotation.x = sz * Math.PI / 2.35; holder.add(f); headGroup.add(holder); pectFins.push({ holder, sz });
+}
+// eye light
+const eyeLight = new THREE.PointLight(0xff9933, 0, 32, 2);
+eyeLight.position.set(-3.2, 0.4, 0); headGroup.add(eyeLight);
+
+// pressure rings
+const rings = [];
+for (let i = 0; i < 3; i++) {
+  const r = new THREE.Mesh(new THREE.RingGeometry(0.88, 1.0, 64),
+    new THREE.MeshBasicMaterial({ color: 0xffb060, transparent: true, opacity: 0, side: THREE.DoubleSide, blending: THREE.AdditiveBlending, depthWrite: false }));
+  r.position.set(-3.0, 0.3, 0); r.rotation.y = -Math.PI / 2; r.visible = false;
+  headGroup.add(r); rings.push({ mesh: r, delay: i * 0.45 });
+}
+// sediment debris on the giant
+const DEB_N = 130;
+const debPos = new Float32Array(DEB_N * 3);
+const debBase = [];
+for (let i = 0; i < DEB_N; i++) debBase.push({ x: -4 + sRand() * 9, y: 3.4 + sRand() * 1.2, z: (sRand() - 0.5) * 5.5, ph: sRand() * 6.28 });
+const debGeo = new THREE.BufferGeometry();
+debGeo.setAttribute('position', new THREE.BufferAttribute(debPos, 3));
+const debMat = new THREE.PointsMaterial({ color: 0x7a8a88, size: 0.14, transparent: true, opacity: 0.9, depthWrite: false });
+const debris = new THREE.Points(debGeo, debMat); debris.frustumCulled = false; giant.add(debris);
+
+// ---------- Camera & Sub keyframes ----------
+const subKeys = [
+  [0, [-32, 3.4, -5]], [6, [-19, 3.7, -2]], [12, [-8, 3.3, 1.5]], [18, [-1, 3.9, -0.5]],
+  [24, [3.5, 3.4, -3]], [30, [6.5, 3.1, -5.5]], [36, [7, 3.0, -6]], [42, [3, 3.2, -4]],
+  [48, [-2, 3.6, -1]], [50, [-10, 3.5, -4]]
+];
+const camPosKeys = [
+  [0, [-34, 4.5, 18]], [5, [-20, 3.8, 11]], [10, [-11, 3.2, 7.5]], [15, [-4, 3.4, 6]],
+  [20, [1, 3.2, 7]], [26, [6, 3.4, 3.5]], [32, [8.5, 3.0, 1.5]], [38, [8, 3.0, -9]],
+  [44, [10, 4.2, -6]], [50, [17, 5.5, 13]]
+];
+const camTargetKeys = [
+  [0, [-28, 3, 0]], [5, [-14, 3.4, -1]], [10, [-6, 3.3, 0]], [15, [0, 3.6, 0]],
+  [20, [4, 4, -4]], [26, [12, 2, -15]], [32, [10.2, 1.6, -16]], [38, [10.2, 2.3, -16]],
+  [44, [11, 3, -15]], [50, [14, 3, -14]]
+];
+
+// ---------- Post-processing ----------
+const composer = new EffectComposer(renderer);
+composer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+composer.setSize(window.innerWidth, window.innerHeight);
+composer.addPass(new RenderPass(scene, camera));
+const bloom = new UnrealBloomPass(new THREE.Vector2(window.innerWidth, window.innerHeight), 1.05, 0.7, 0.22);
+composer.addPass(bloom);
+const finalShader = {
+  uniforms: { tDiffuse: { value: null }, uTime: { value: 0 }, uFade: { value: 1 } },
+  vertexShader: `varying vec2 vUv; void main(){ vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position,1.0); }`,
+  fragmentShader: `
+    uniform sampler2D tDiffuse; uniform float uTime; uniform float uFade; varying vec2 vUv;
+    float hash(vec2 p){ return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
+    void main(){
+      vec4 col = texture2D(tDiffuse, vUv);
+      float d = length(vUv - 0.5) * 1.45;
+      float vig = 1.0 - 0.58 * pow(d, 2.4);
+      col.rgb *= vig;
+      float grain = (hash(vUv * 913.0 + fract(uTime) * 131.0) - 0.5) * 0.028;
+      col.rgb += grain;
+      col.rgb = mix(vec3(0.0), col.rgb, uFade);
+      gl_FragColor = col;
+    }`
+};
+const finalPass = new ShaderPass(finalShader);
+composer.addPass(finalPass);
+composer.addPass(new OutputPass());
+
+window.addEventListener('resize', () => {
+  camera.aspect = window.innerWidth / window.innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(window.innerWidth, window.innerHeight);
+  composer.setSize(window.innerWidth, window.innerHeight);
+});
+
+// ---------- Animation ----------
+const _next = new THREE.Vector3(), _prev = new THREE.Vector3(), _target = new THREE.Vector3(), _fwd = new THREE.Vector3();
+let firstNow = null;
+
+function animate(now) {
+  requestAnimationFrame(animate);
+  if (firstNow === null) firstNow = now;
+  const t = ((now - firstNow) / 1000) % DURATION;
+
+  // --- Submersible ---
+  sampleVecKeys(subKeys, t, sub.position);
+  sampleVecKeys(subKeys, Math.min(49.99, t + 0.4), _next);
+  sampleVecKeys(subKeys, Math.max(0, t - 0.4), _prev);
+  if (_next.distanceToSquared(sub.position) > 0.0001) sub.lookAt(_next);
+  const vx1 = sub.position.x - _prev.x, vz1 = sub.position.z - _prev.z;
+  const vx2 = _next.x - sub.position.x, vz2 = _next.z - sub.position.z;
+  const cross = vx1 * vz2 - vz1 * vx2;
+  sub.rotateZ(clamp01(cross * 0.12) * Math.sign(cross || 1) * 0.06 + Math.sin(t * 0.7) * 0.015);
+  _fwd.subVectors(_next, sub.position).normalize();
+
+  let flicker = 1;
+  if (t > 29 && t < 33.5) flicker = 0.78 + 0.22 * Math.sin(t * 43.7) * Math.sin(t * 11.3 + 1.7);
+  if (t > 34 && t < 35.6) flicker = 0.55 + 0.45 * Math.sin((t - 34) * 22.0);
+  spot.intensity = 900 * flicker;
+  subPoint.intensity = 36 * flicker;
+  for (const m of coneMats) { m.uniforms.uTime.value = t; m.uniforms.uIntensity.value = flicker; }
+  for (const p of props) p.rotation.z = t * 34;
+
+  // bubbles
+  for (let i = 0; i < BUB_N; i++) {
+    const s = bubSeeds[i];
+    const age = (t * 1.25 + s.o) % 2.2;
+    bubPos[i * 3] = sub.position.x - _fwd.x * (1.6 + age * 1.1) + s.side + Math.sin(t * 3 + s.ph) * 0.08 * age;
+    bubPos[i * 3 + 1] = sub.position.y + 0.2 + age * 0.85;
+    bubPos[i * 3 + 2] = sub.position.z - _fwd.z * (1.6 + age * 1.1) + Math.cos(t * 2.4 + s.ph) * 0.08 * age;
+  }
+  bubGeo.attributes.position.needsUpdate = true;
+
+  // --- Camera ---
+  sampleVecKeys(camPosKeys, t, camera.position);
+  sampleVecKeys(camTargetKeys, t, _target);
+  let shakeAmp = 0.028;
+  if (t > 33.8 && t < 36.6) shakeAmp += (1 - (t - 33.8) / 2.8) * 0.13;
+  camera.position.x += Math.sin(t * 31.7) * shakeAmp;
+  camera.position.y += Math.sin(t * 27.3 + 1.3) * shakeAmp * 0.6;
+  camera.position.z += Math.cos(t * 29.1) * shakeAmp * 0.5;
+  camera.lookAt(_target);
+
+  // --- Marine snow & plankton ---
+  for (let i = 0; i < SNOW_N; i++) {
+    const b = snowBase[i];
+    const drift = (t * 0.14 + b.ph) % 15;
+    snowPos[i * 3] = b.x + Math.sin(t * 0.2 + b.ph) * 0.5;
+    snowPos[i * 3 + 1] = 15 - drift;
+    snowPos[i * 3 + 2] = b.z + Math.cos(t * 0.17 + b.ph) * 0.5;
+  }
+  snowGeo.attributes.position.needsUpdate = true;
+  plankMat.uniforms.uTime.value = t;
+  plankMat.uniforms.uLightPos.value.copy(sub.position);
+
+  // --- Jellyfish ---
+  const panicJ = smooth01((t - 33.6) / 1.3);
+  for (const j of jellies) {
+    const pulse = 1 + 0.14 * Math.sin(t * 2.1 + j.ph);
+    j.bell.scale.set(2 - pulse, pulse, 2 - pulse);
+    j.core.scale.setScalar(1 + 0.25 * Math.sin(t * 2.1 + j.ph));
+    j.g.position.x = j.bx + Math.sin(t * 0.35 + j.ph) * 0.6 - panicJ * Math.sign(j.bx - 14 || 1) * 2.2;
+    j.g.position.y = j.by + Math.sin(t * 0.6 + j.ph) * 0.45 + panicJ * (2.2 + (j.ph % 2));
+    j.g.position.z = j.bz + Math.cos(t * 0.3 + j.ph) * 0.5;
+    j.g.rotation.z = Math.sin(t * 0.5 + j.ph) * 0.1;
+    j.tents.forEach((tt, idx) => { tt.rotation.x = Math.sin(t * 2.4 + j.ph + idx) * 0.28; tt.rotation.z = Math.cos(t * 2.0 + j.ph + idx * 1.3) * 0.22; });
+  }
+
+  // --- Fish school ---
+  const panicF = smooth01((t - 33.4) / 1.0);
+  const cx = 2 + Math.sin(t * 0.1) * 1.2, cy = 4.2 + Math.sin(t * 0.3) * 0.3, cz = -3;
+  for (let i = 0; i < FISH_N; i++) {
+    const f = fishPhases[i];
+    const ang = t * f.sp + f.ph;
+    const rad = f.r * (1 + panicF * 1.4) + Math.sin(t * 0.8 + f.ph) * 0.25;
+    const x = cx + Math.cos(ang) * rad;
+    const z = cz + Math.sin(ang) * rad * 0.72;
+    const y = cy + Math.sin(ang * 2 + f.ph) * 1.0 + Math.sin(t * 1.3 + f.ph) * 0.2 + panicF * (2.2 + (i % 5) * 0.55);
+    const a2 = ang + 0.12;
+    dummy.position.set(x, y, z);
+    dummy.lookAt(cx + Math.cos(a2) * rad, y + Math.sin(t * 1.3 + f.ph + 0.1) * 0.2, cz + Math.sin(a2) * rad * 0.72);
+    dummy.scale.setScalar(1 + panicF * 0.1);
+    dummy.updateMatrix();
+    fishMesh.setMatrixAt(i, dummy.matrix);
+  }
+  fishMesh.instanceMatrix.needsUpdate = true;
+
+  // --- Giant awakening ---
+  const eyeOpen = smooth01((t - 33.8) / 2.4);
+  const headLift = smooth01((t - 35.0) / 10.0);
+  const breath = Math.sin(t * 0.9 + headLift * 1.4) * (0.014 + 0.012 * headLift);
+  torso.scale.set(6.0 * (1 + breath), 3.1 * (1 + breath * 1.4), 4.5 * (1 + breath));
+  headGroup.rotation.z = -0.55 * headLift - breath * 0.02;
+  headGroup.position.y = 1.5 + 0.95 * headLift + breath * 0.05;
+  headGroup.position.x = -3.8 - 0.75 * headLift;
+  jawGroup.rotation.z = 0.1 + 0.38 * smooth01((t - 36) / 7.0) + Math.sin(t * 0.9) * 0.015;
+  eyeMat.emissiveIntensity = 0.15 + 6.5 * eyeOpen * (0.9 + 0.14 * Math.sin(t * 3.0));
+  eyeLight.intensity = 320 * eyeOpen;
+  mouthMat.emissiveIntensity = 3.2 * eyeOpen;
+  bioMat.emissiveIntensity = 0.55 + 3.2 * eyeOpen + 0.3 * Math.sin(t * 2.0);
+  crystalMat.emissiveIntensity = 0.25 + 2.4 * eyeOpen;
+  coralMatA.emissiveIntensity = 1.15 + 0.35 * Math.sin(t * 1.5);
+  coralMatB.emissiveIntensity = 1.05 + 0.3 * Math.sin(t * 1.3 + 2.0);
+  for (const lid of eyelids) {
+    lid.position.y = eyeOpen * 0.38;
+    lid.position.x = -eyeOpen * 0.12;
+    lid.scale.set(1, 0.78 * (1 - 0.55 * eyeOpen), 1);
+  }
+  for (const pf of pectFins) pf.holder.rotation.x = pf.sz * (0.15 + headLift * 0.45) + Math.sin(t * 0.5) * 0.05;
+
+  for (const r of rings) {
+    const age = t - 34.2 - r.delay;
+    if (age > 0 && age < 3.2 && eyeOpen > 0.1) {
+      r.mesh.visible = true;
+      const s = 1 + age * 4.6;
+      r.mesh.scale.set(s, s, s);
+      r.mesh.material.opacity = (1 - age / 3.2) * 0.55 * eyeOpen;
+    } else r.mesh.visible = false;
+  }
+  for (let i = 0; i < DEB_N; i++) {
+    const b = debBase[i];
+    if (t < 33.6) { debPos[i * 3] = b.x; debPos[i * 3 + 1] = b.y; debPos[i * 3 + 2] = b.z; }
+    else {
+      const age = t - 33.6;
+      debPos[i * 3] = b.x + Math.sin(b.ph + age) * 0.25 * age;
+      debPos[i * 3 + 1] = b.y - age * age * 0.85 - age * 0.25;
+      debPos[i * 3 + 2] = b.z + Math.cos(b.ph + age) * 0.2 * age;
+    }
+  }
+  debGeo.attributes.position.needsUpdate = true;
+  debMat.opacity = t < 33.6 ? 0.9 : Math.max(0, 1 - (t - 33.6) * 0.35);
+
+  // --- Fade for seamless loop ---
+  const fade = smooth01(t / 1.4) * (1 - smooth01((t - 48.4) / 1.6));
+  finalPass.uniforms.uTime.value = t;
+  finalPass.uniforms.uFade.value = fade;
+
+  composer.render();
+}
+requestAnimationFrame(animate);
+</script>
+</body>
+</html>

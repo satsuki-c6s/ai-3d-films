@@ -1,0 +1,269 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Spring Memory</title>
+    <style>
+        body { margin: 0; overflow: hidden; background-color: #87CEEB; }
+        canvas { display: block; width: 100vw; height: 100vh; }
+    </style>
+</head>
+<body>
+<script type="importmap">
+{
+    "imports": {
+        "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js"
+    }
+}
+</script>
+<script type="module">
+import * as THREE from 'three';
+
+/**
+ * 50-second Cinematic Animation
+ * Subject: Canola field, stream, railway, tunnel, and an SL.
+ */
+
+const DURATION = 50;
+
+// --- Setup ---
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x87CEEB);
+
+const camera = new THREE.PerspectiveCamera(60, window.innerWidth / window.innerHeight, 0.1, 2000);
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setSize(window.innerWidth, window.innerHeight);
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.2;
+document.body.appendChild(renderer.domElement);
+
+window.addEventListener('resize', () => {
+    camera.aspect = window.innerWidth / window.innerHeight;
+    camera.updateProjectionMatrix();
+    renderer.setSize(window.innerWidth, window.innerHeight);
+});
+
+// --- Lighting ---
+const ambientLight = new THREE.HemisphereLight(0xffffff, 0x444444, 1.0);
+scene.add(ambientLight);
+
+const sun = new THREE.DirectionalLight(0xffffff, 2.0);
+sun.position.set(50, 100, 50);
+sun.castShadow = true;
+sun.shadow.camera.left = -200;
+sun.shadow.camera.right = 200;
+sun.shadow.camera.top = 200;
+sun.shadow.camera.bottom = -200;
+sun.shadow.mapSize.width = 2048;
+sun.shadow.mapSize.height = 2048;
+scene.add(sun);
+
+// --- Environment ---
+
+// 1. Ground (Grass/Field)
+const groundGeo = new THREE.PlaneGeometry(1000, 1000);
+const groundMat = new THREE.MeshStandardMaterial({ color: 0x44aa44, roughness: 1 });
+const ground = new THREE.Mesh(groundGeo, groundMat);
+ground.rotation.x = -Math.PI / 2;
+ground.receiveShadow = true;
+scene.add(ground);
+
+// 2. Canola Flowers (Instanced)
+const flowerCount = 25000;
+const flowerGeo = new THREE.SphereGeometry(0.25, 4, 4);
+const flowerMat = new THREE.MeshStandardMaterial({ color: 0xFFD700, roughness: 0.8 });
+const flowers = new THREE.InstancedMesh(flowerGeo, flowerMat, flowerCount);
+const dummy = new THREE.Object3D();
+for (let i = 0; i < flowerCount; i++) {
+    dummy.position.set((Math.random() - 0.5) * 500, 0.2, (Math.random() - 0.5) * 500);
+    // Keep path clear for tracks
+    if (Math.abs(dummy.position.x) < 15 && Math.abs(dummy.position.z) < 200) {
+        dummy.position.x += 25;
+    }
+    dummy.rotation.y = Math.random() * Math.PI;
+    dummy.scale.setScalar(0.5 + Math.random());
+    dummy.updateMatrix();
+    flowers.setMatrixAt(i, dummy.matrix);
+}
+flowers.receiveShadow = true;
+scene.add(flowers);
+
+// 3. Stream
+const waterGeo = new THREE.PlaneGeometry(40, 1000);
+const waterMat = new THREE.MeshStandardMaterial({ 
+    color: 0x00aaff, 
+    transparent: true, 
+    opacity: 0.7, 
+    roughness: 0.1, 
+    metalness: 0.3 
+});
+const water = new THREE.Mesh(waterGeo, waterMat);
+water.rotation.x = -Math.PI / 2;
+water.position.set(-40, 0.05, 0);
+scene.add(water);
+
+// 4. Railway
+const railGroup = new THREE.Group();
+const railMat = new THREE.MeshStandardMaterial({ color: 0x333333, metalness: 0.8, roughness: 0.2 });
+const sleeperGeo = new THREE.BoxGeometry(2, 0.1, 0.6);
+const sleeperMat = new THREE.MeshStandardMaterial({ color: 0x4b3621 });
+
+// Tracks
+const r1 = new THREE.Mesh(new THREE.CylinderGeometry(0.15, 0.15, 1000), railMat);
+r1.rotation.z = Math.PI / 2;
+r1.position.set(-0.7, 0.15, 0);
+const r2 = r1.clone();
+r2.position.set(0.7, 0.15, 0);
+railGroup.add(r1, r2);
+
+// Sleepers
+for (let z = -500; z < 500; z += 1.5) {
+    const s = new THREE.Mesh(sleeperGeo, sleeperMat);
+    s.position.set(0, 0.05, z);
+    s.receiveShadow = true;
+    railGroup.add(s);
+}
+scene.add(railGroup);
+
+// 5. Tunnel
+const tunnelGeo = new THREE.CylinderGeometry(6, 6, 60, 24, 1, true);
+const tunnelMat = new THREE.MeshStandardMaterial({ color: 0x111111, side: THREE.BackSide });
+const tunnel = new THREE.Mesh(tunnelGeo, tunnelMat);
+tunnel.rotation.z = Math.PI / 2;
+tunnel.position.set(0, 5, -130);
+scene.add(tunnel);
+
+// --- SL (Steam Locomotive) ---
+const slGroup = new THREE.Group();
+
+// Boiler
+const boiler = new THREE.Mesh(new THREE.CylinderGeometry(1.4, 1.4, 10, 24), new THREE.MeshStandardMaterial({ color: 0x111111, metalness: 0.7, roughness: 0.2 }));
+boiler.rotation.z = Math.PI / 2;
+slGroup.add(boiler);
+
+// Cab
+const cab = new THREE.Mesh(new THREE.BoxGeometry(3, 3.5, 2.5), new THREE.MeshStandardMaterial({ color: 0x111111, metalness: 0.3 }));
+cab.position.set(-6, 2, 0);
+slGroup.add(cab);
+
+// Chimney
+const chimney = new THREE.Mesh(new THREE.CylinderGeometry(0.6, 0.6, 2, 16), new THREE.MeshStandardMaterial({ color: 0x111111 }));
+chimney.position.set(3, 2, 0);
+slGroup.add(chimney);
+
+// Wheels
+const wheelGeo = new THREE.CylinderGeometry(0.9, 0.9, 0.6, 16);
+const wheelMat = new THREE.MeshStandardMaterial({ color: 0x222222, metalness: 0.5 });
+const wheels = [];
+const wheelXPositions = [-4, -1, 1, 4];
+wheelXPositions.forEach(x => {
+    const w = new THREE.Mesh(wheelGeo, wheelMat);
+    w.rotation.x = Math.PI / 2;
+    w.position.set(x, 0.9, 0);
+    slGroup.add(w);
+    wheels.push(w);
+});
+
+scene.add(slGroup);
+
+// --- Smoke System ---
+const smokeCount = 400;
+const smokeGeo = new THREE.BufferGeometry();
+const smokePos = new Float32Array(smokeCount * 3);
+for (let i = 0; i < smokeCount; i++) {
+    smokePos[i * 3] = 0; smokePos[i * 3 + 1] = 0; smokePos[i * 3 + 2] = 0;
+}
+smokeGeo.setAttribute('position', new THREE.BufferAttribute(smokePos, 3));
+const smokeMat = new THREE.PointsMaterial({ color: 0xeeeeee, size: 1.5, transparent: true, opacity: 0.4 });
+const smokePoints = new THREE.Points(smokeGeo, smokeMat);
+scene.add(smokePoints);
+
+const smokeParticles = [];
+for (let i = 0; i < smokeCount; i++) {
+    smokeParticles.push({
+        pos: new THREE.Vector3(0, 0, 0),
+        vel: new THREE.Vector3(0, 0, 0),
+        life: Math.random() * 10
+    });
+}
+
+// --- Animation ---
+
+const camPath = new THREE.CatmullRomCurve3([
+    new THREE.Vector3(80, 40, 150),    // Start: Over the field
+    new THREE.Vector3(0, 5, 50),      // Over stream
+    new THREE.Vector3(-30, 2, -50),   // Near tracks
+    new THREE.Vector3(15, 10, -150),  // Above tunnel
+    new THREE.Vector3(60, 20, -50),   // Following train
+    new THREE.Vector3(150, 60, 150)   // High far away
+]);
+
+const startTime = performance.now();
+
+function animate() {
+    const now = performance.now();
+    const elapsed = (now - startTime) / 1000;
+    const t = (elapsed % DURATION) / DURATION;
+
+    // 1. Camera Path
+    const camPos = camPath.getPoint(t);
+    const lookAtPos = camPath.getPoint(Math.min(t + 0.01, 1));
+    camera.position.copy(camPos);
+    camera.lookAt(lookAtPos);
+
+    // 2. Train Movement (Z goes from 200 down to -200)
+    const trainZ = 200 - (t * 400);
+    slGroup.position.set(0, 0.9, trainZ);
+    
+    // Wheel animation
+    wheels.forEach(w => w.rotation.x += 0.4);
+
+    // 3. Smoke Animation (World Space)
+    const chimneyWorldPos = new THREE.Vector3(3, 3.5, 0);
+    chimneyWorldPos.applyMatrix4(slGroup.matrixWorld);
+
+    const positions = smokePoints.geometry.attributes.position.array;
+    for (let i = 0; i < smokeCount; i++) {
+        const p = smokeParticles[i];
+        
+        // Life/Reset logic
+        if (p.life <= 0) {
+            p.pos.copy(chimneyWorldPos);
+            p.vel.set(
+                (Math.random() - 0.5) * 0.2,
+                Math.random() * 0.15 + 0.05,
+                (Math.random() - 0.5) * 0.1
+            );
+            p.life = Math.random() * 2 + 1;
+        }
+
+        // Move particle
+        p.pos.x += p.vel.x;
+        p.pos.y += p.vel.y;
+        p.pos.z += p.vel.z;
+        p.life -= 0.016; // Approximate dt
+
+        // Scale smoke as it drifts
+        // (Update array directly)
+        positions[i * 3] = p.pos.x;
+        positions[i * 3 + 1] = p.pos.y;
+        positions[i * 3 + 2] = p.pos.z;
+    }
+    smokePoints.geometry.attributes.position.needsUpdate = true;
+
+    // 4. Environment Effects
+    water.material.opacity = 0.6 + Math.sin(elapsed * 2) * 0.1;
+
+    renderer.render(scene, camera);
+    requestAnimationFrame(animate);
+}
+
+animate();
+
+</script>
+</body>
+</html>

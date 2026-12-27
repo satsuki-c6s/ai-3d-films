@@ -1,0 +1,858 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>滝の前の葉</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #000; }
+  #c { display: block; width: 100vw; height: 100vh; }
+  .vig { position: fixed; inset: 0; pointer-events: none; z-index: 4;
+    background: radial-gradient(ellipse at center, transparent 56%, rgba(8,6,18,0.44) 100%); }
+  #fade { position: fixed; inset: 0; background: #000; pointer-events: none; z-index: 5;
+    animation: fd 2.4s ease-out 0.1s forwards; }
+  @keyframes fd { to { opacity: 0; } }
+</style>
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
+  }
+}
+</script>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div class="vig"></div>
+<div id="fade"></div>
+<script type="module">
+import * as THREE from 'three';
+
+const LOOP = 50;
+const TWO_PI = Math.PI * 2;
+
+const fract = x => x - Math.floor(x);
+const hash1 = n => fract(Math.sin(n * 127.1 + 311.7) * 43758.5453);
+function noise1(x){
+  const i = Math.floor(x), f = x - i;
+  const u = f * f * (3 - 2 * f);
+  return hash1(i) * (1 - u) + hash1(i + 1) * u;
+}
+const sstep = (a, b, x) => {
+  const t = Math.min(1, Math.max(0, (x - a) / (b - a)));
+  return t * t * (3 - 2 * t);
+};
+const lerp = (a, b, t) => a + (b - a) * t;
+const easeInOut = p => p < 0.5 ? 2 * p * p : 1 - Math.pow(-2 * p + 2, 2) / 2;
+
+const T_DETACH = 15.5;
+const T_HIT = 17.6;
+const LEAF_TIP = new THREE.Vector3(-5.5, 5.5, 3.6);
+const IMPACT = new THREE.Vector2(-5.5, 3.6); // x, z
+
+// ---------- renderer / scene / camera ----------
+const canvas = document.getElementById('c');
+const renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+renderer.setSize(window.innerWidth, window.innerHeight);
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.12;
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+
+const scene = new THREE.Scene();
+scene.fog = new THREE.Fog(0xe8c9a8, 45, 150);
+
+const camera = new THREE.PerspectiveCamera(38, window.innerWidth / window.innerHeight, 0.1, 600);
+camera.position.set(0, 4.8, 23.5);
+
+// ---------- canvas textures ----------
+function radialTexture(size, stops){
+  const c = document.createElement('canvas');
+  c.width = c.height = size;
+  const ctx = c.getContext('2d');
+  const g = ctx.createRadialGradient(size / 2, size / 2, 0, size / 2, size / 2, size / 2);
+  for (const [o, col] of stops) g.addColorStop(o, col);
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, size, size);
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}
+const glowTex = radialTexture(128, [[0, 'rgba(255,255,255,1)'], [0.3, 'rgba(255,255,255,0.5)'], [1, 'rgba(255,255,255,0)']]);
+const mistTex = radialTexture(256, [[0, 'rgba(255,255,255,0.85)'], [0.5, 'rgba(255,255,255,0.38)'], [1, 'rgba(255,255,255,0)']]);
+function beamTexture(){
+  const c = document.createElement('canvas'); c.width = 64; c.height = 256;
+  const ctx = c.getContext('2d');
+  const g = ctx.createLinearGradient(0, 0, 0, 256);
+  g.addColorStop(0, 'rgba(255,238,196,0)');
+  g.addColorStop(0.72, 'rgba(255,228,172,0.34)');
+  g.addColorStop(1, 'rgba(255,228,172,0.95)');
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, 64, 256);
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}
+const beamTex = beamTexture();
+
+// ---------- sky ----------
+const skyUniforms = { uTime: { value: 0 }, uNight: { value: 0 } };
+const skyMat = new THREE.ShaderMaterial({
+  uniforms: skyUniforms,
+  side: THREE.BackSide,
+  depthWrite: false,
+  fog: false,
+  vertexShader: `
+    varying vec3 vDir;
+    void main(){
+      vDir = position;
+      vec4 mv = modelViewMatrix * vec4(position, 1.0);
+      gl_Position = projectionMatrix * mv;
+    }
+  `,
+  fragmentShader: `
+    varying vec3 vDir;
+    uniform float uTime;
+    uniform float uNight;
+    void main(){
+      vec3 d = normalize(vDir);
+      vec3 dawnTop = vec3(0.42, 0.60, 0.86);
+      vec3 dawnHor = vec3(1.05, 0.78, 0.52);
+      vec3 nightTop = vec3(0.035, 0.05, 0.14);
+      vec3 nightHor = vec3(0.169, 0.137, 0.251);
+      vec3 top = mix(dawnTop, nightTop, uNight);
+      vec3 hor = mix(dawnHor, nightHor, uNight);
+      float h = clamp(d.y, 0.0, 1.0);
+      vec3 col = mix(hor, top, pow(h, 0.62));
+      vec3 sunDir = normalize(vec3(-0.38, mix(0.20, 0.03, uNight), -0.85));
+      float s = max(dot(d, sunDir), 0.0);
+      vec3 sunCol = mix(vec3(1.0, 0.72, 0.42), vec3(0.55, 0.60, 1.0), uNight);
+      col += sunCol * (pow(s, 300.0) * 1.4 + pow(s, 16.0) * 0.30) * mix(1.0, 0.5, uNight);
+      vec3 cell = floor(d * 180.0);
+      float rnd = fract(sin(dot(cell, vec3(12.9898, 78.233, 45.164))) * 43758.5453);
+      float star = step(0.993, rnd) * smoothstep(0.02, 0.25, d.y);
+      star *= 0.55 + 0.45 * sin(uTime * 3.0 + rnd * 40.0);
+      col += vec3(0.85, 0.92, 1.0) * star * uNight;
+      gl_FragColor = vec4(col, 1.0);
+    }
+  `
+});
+const sky = new THREE.Mesh(new THREE.SphereGeometry(320, 32, 20), skyMat);
+sky.frustumCulled = false;
+sky.renderOrder = -100;
+scene.add(sky);
+
+// ---------- lights ----------
+const hemi = new THREE.HemisphereLight(0xffe3c0, 0x27312c, 0.85);
+scene.add(hemi);
+const sun = new THREE.DirectionalLight(0xffd9a6, 2.2);
+sun.position.set(-18, 26, -28);
+sun.castShadow = true;
+sun.shadow.mapSize.set(1024, 1024);
+sun.shadow.camera.left = -34; sun.shadow.camera.right = 34;
+sun.shadow.camera.top = 34; sun.shadow.camera.bottom = -34;
+sun.shadow.camera.near = 1; sun.shadow.camera.far = 120;
+sun.shadow.bias = -0.0008;
+sun.shadow.normalBias = 0.02;
+scene.add(sun);
+scene.add(sun.target);
+sun.target.position.set(0, 2, 0);
+const fill = new THREE.DirectionalLight(0xa8c4e8, 0.35);
+fill.position.set(12, 10, 30);
+scene.add(fill);
+const masterGlow = new THREE.PointLight(0xffc884, 0, 16, 2);
+scene.add(masterGlow);
+const impactGlow = new THREE.PointLight(0x8fd8ff, 0, 14, 2);
+scene.add(impactGlow);
+
+// ---------- mountains / cliff / shore ----------
+function makeRidge(width, maxH, seed, z, yBase, color){
+  const shape = new THREE.Shape();
+  shape.moveTo(-width / 2, -2);
+  const n = 64;
+  for (let i = 0; i <= n; i++){
+    const x = -width / 2 + (i / n) * width;
+    const peak = Math.exp(-Math.pow((x + 34) / 46, 2)) * 0.5 + Math.exp(-Math.pow((x - 40) / 42, 2)) * 0.38;
+    const h = maxH * (0.16 + 0.62 * noise1(x * 0.045 + seed * 7.3) + peak);
+    shape.lineTo(x, h);
+  }
+  shape.lineTo(width / 2, -2);
+  const geo = new THREE.ShapeGeometry(shape);
+  const mat = new THREE.MeshBasicMaterial({ color, fog: true });
+  const m = new THREE.Mesh(geo, mat);
+  m.position.set(0, yBase, z);
+  scene.add(m);
+  return mat;
+}
+const ridgeNights = [0x77828f, 0x4d5c5e, 0x37473e];       // will be lerped dawn->night
+const ridgeDawns  = [0x77828f, 0x4d5c5e, 0x37473e];
+const ridgeNightsC = [new THREE.Color(0x1a2138), new THREE.Color(0x121829), new THREE.Color(0x0d1322)];
+const ridgeDawnsC  = ridgeNights.map(c => new THREE.Color(c));
+const ridges = [];
+ridges.push({ mat: makeRidge(230, 30, 1.3, -78, 0.3, 0x77828f), dawn: ridgeDawnsC[0], night: ridgeNightsC[0] });
+ridges.push({ mat: makeRidge(190, 20, 2.7, -58, 0.25, 0x4d5c5e), dawn: ridgeDawnsC[1], night: ridgeNightsC[1] });
+ridges.push({ mat: makeRidge(160, 12.5, 3.9, -44, 0.2, 0x37473e), dawn: ridgeDawnsC[2], night: ridgeNightsC[2] });
+
+const cliffMat = new THREE.MeshStandardMaterial({ color: 0x4a4753, roughness: 0.95, flatShading: true });
+const cliff = new THREE.Mesh(new THREE.BoxGeometry(21, 24, 8), cliffMat);
+cliff.position.set(0, 11, -28);
+cliff.castShadow = true; cliff.receiveShadow = true;
+scene.add(cliff);
+const cliffL = new THREE.Mesh(new THREE.BoxGeometry(11, 17, 9), cliffMat);
+cliffL.position.set(-14.5, 6.5, -25.5); cliffL.rotation.y = 0.28;
+cliffL.castShadow = true; cliffL.receiveShadow = true;
+scene.add(cliffL);
+const cliffR = new THREE.Mesh(new THREE.BoxGeometry(11, 17, 9), cliffMat);
+cliffR.position.set(14.5, 6.8, -25.5); cliffR.rotation.y = -0.28;
+cliffR.castShadow = true; cliffR.receiveShadow = true;
+scene.add(cliffR);
+
+const shoreMat = new THREE.MeshStandardMaterial({ color: 0x2a332b, roughness: 1.0 });
+const shore = new THREE.Mesh(new THREE.PlaneGeometry(150, 26), shoreMat);
+shore.rotation.x = -Math.PI / 2;
+shore.position.set(0, 0.35, 21.5);
+shore.receiveShadow = true;
+scene.add(shore);
+
+const rockMat = new THREE.MeshStandardMaterial({ color: 0x56555e, roughness: 0.95, flatShading: true });
+function addRock(x, y, z, r, sx, sy, sz){
+  const m = new THREE.Mesh(new THREE.DodecahedronGeometry(r, 0), rockMat);
+  m.position.set(x, y, z);
+  m.scale.set(sx, sy, sz);
+  m.rotation.set(hash1(x) * 3, hash1(z) * 3, hash1(x + z) * 3);
+  m.castShadow = true; m.receiveShadow = true;
+  scene.add(m);
+  return m;
+}
+addRock(-6.5, 0.1, -6, 1.2, 1.2, 0.7, 1.1);
+addRock(8.5, 0.15, -4, 1.5, 1.3, 0.72, 1.15);
+addRock(-3.6, 0.1, -20.6, 1.4, 1.1, 0.62, 1.05);
+addRock(3.6, 0.12, -20.8, 1.5, 1.15, 0.6, 1.1);
+const masterRock = addRock(4.5, 0.15, 5.5, 1.9, 1.35, 0.62, 1.1);
+
+const bushMat = new THREE.MeshStandardMaterial({ color: 0x1e2c22, roughness: 1.0, flatShading: true });
+function addBush(x, z, s){
+  const m = new THREE.Mesh(new THREE.ConeGeometry(1.0, 1.6, 7), bushMat);
+  m.position.set(x, 0.35 + 0.8 * s, z);
+  m.scale.setScalar(s);
+  m.castShadow = true;
+  scene.add(m);
+}
+addBush(-16, 13.5, 1.4);
+addBush(15.5, 14.2, 1.7);
+addBush(-9.5, 20.5, 1.2);
+addBush(10.5, 22.0, 1.5);
+
+// ---------- water ----------
+const waterUniforms = {
+  uTime: { value: 0 },
+  uImpact: { value: new THREE.Vector2(IMPACT.x, IMPACT.y) },
+  uImpactT: { value: T_HIT },
+  uDeep: { value: new THREE.Color(0x0b1a26) },
+  uRefl: { value: new THREE.Color(0x74808e) },
+  uLightColor: { value: new THREE.Color(0xffd9a6) },
+  uLightDir: { value: new THREE.Vector3(-0.44, 0.64, -0.69).normalize() },
+  uFogColor: { value: new THREE.Color(0xe8c9a8) },
+  uImpactGlow: { value: 0 }
+};
+const waterMat = new THREE.ShaderMaterial({
+  uniforms: waterUniforms,
+  vertexShader: `
+    uniform float uTime;
+    uniform vec2 uImpact;
+    uniform float uImpactT;
+    varying vec3 vWorld;
+    varying vec3 vNormal;
+    varying float vRidge;
+    void main(){
+      vec4 wp4 = modelMatrix * vec4(position, 1.0);
+      vec3 wp = wp4.xyz;
+      float t = uTime;
+      float w1a = wp.x * 0.21 + t * 0.3770;
+      float w2a = wp.z * 0.30 - t * 0.5027;
+      float w3a = (wp.x + wp.z) * 0.11 + t * 0.6283;
+      float w = sin(w1a) * 0.055 + sin(w2a) * 0.05 + sin(w3a) * 0.045;
+      float d = length(wp.xz - uImpact);
+      float tt = t - uImpactT;
+      float amp = exp(-max(tt, 0.0) * 0.22) * step(0.0, tt);
+      float ringEnv = exp(-d * 0.33);
+      float ring = sin(d * 5.2 - tt * 8.0) * ringEnv * amp;
+      w += ring * 0.30;
+      float ringDiff = 0.0;
+      float dirx = 0.0, dirz = 0.0;
+      if (d > 0.001 && amp > 0.001) {
+        ringDiff = 0.30 * (cos(d * 5.2 - tt * 8.0) * 5.2 - sin(d * 5.2 - tt * 8.0) * 0.33) * ringEnv * amp;
+        dirx = (wp.x - uImpact.x) / d;
+        dirz = (wp.z - uImpact.y) / d;
+      }
+      float dwdx = 0.21 * 0.055 * cos(w1a) + 0.11 * 0.045 * cos(w3a) + ringDiff * dirx;
+      float dwdz = 0.30 * 0.05 * cos(w2a) + 0.11 * 0.045 * cos(w3a) + ringDiff * dirz;
+      vec3 n = normalize(vec3(-dwdx, 1.0, -dwdz));
+      wp.y += w;
+      vWorld = wp;
+      vNormal = n;
+      vRidge = w;
+      gl_Position = projectionMatrix * viewMatrix * vec4(wp, 1.0);
+    }
+  `,
+  fragmentShader: `
+    uniform float uTime;
+    uniform vec3 uDeep;
+    uniform vec3 uRefl;
+    uniform vec3 uLightColor;
+    uniform vec3 uLightDir;
+    uniform vec3 uFogColor;
+    uniform float uImpactGlow;
+    uniform vec2 uImpact;
+    varying vec3 vWorld;
+    varying vec3 vNormal;
+    varying float vRidge;
+    void main(){
+      vec3 V = normalize(cameraPosition - vWorld);
+      vec3 N = normalize(vNormal);
+      float fres = pow(1.0 - max(dot(V, N), 0.0), 3.0);
+      vec3 col = mix(uDeep, uRefl, 0.18 + 0.70 * fres);
+      vec3 L = normalize(uLightDir);
+      vec3 R = reflect(-L, N);
+      float spec = pow(max(dot(R, V), 0.0), 110.0);
+      col += uLightColor * spec * 1.6;
+      float broad = pow(max(dot(R, V), 0.0), 6.0);
+      col += uLightColor * broad * 0.10;
+      col += uRefl * smoothstep(0.09, 0.28, abs(vRidge)) * 0.32;
+      float d = length(vWorld.xz - uImpact);
+      float glow = exp(-d * d * 0.20) * uImpactGlow;
+      col += vec3(0.55, 0.75, 1.0) * glow * (0.55 + 0.25 * sin(uTime * 4.0));
+      float dist = length(cameraPosition - vWorld);
+      float fogF = smoothstep(45.0, 150.0, dist);
+      col = mix(col, uFogColor, fogF);
+      gl_FragColor = vec4(col, 1.0);
+    }
+  `
+});
+const water = new THREE.Mesh(new THREE.PlaneGeometry(140, 78, 120, 72), waterMat);
+water.rotation.x = -Math.PI / 2;
+water.position.set(0, 0, -11.5);
+scene.add(water);
+
+// ---------- waterfall ----------
+const waterfallUniforms = { uTime: { value: 0 }, uEnch: { value: 0 } };
+const waterfallMat = new THREE.ShaderMaterial({
+  uniforms: waterfallUniforms,
+  transparent: true,
+  depthWrite: false,
+  side: THREE.DoubleSide,
+  fog: false,
+  vertexShader: `
+    varying vec2 vUv;
+    void main(){
+      vUv = uv;
+      gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+    }
+  `,
+  fragmentShader: `
+    uniform float uTime;
+    uniform float uEnch;
+    varying vec2 vUv;
+    float hash(vec2 p){ return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
+    float noise(vec2 p){
+      vec2 i = floor(p);
+      vec2 f = fract(p);
+      vec2 u = f * f * (3.0 - 2.0 * f);
+      return mix(mix(hash(i), hash(i + vec2(1.0, 0.0)), u.x),
+                 mix(hash(i + vec2(0.0, 1.0)), hash(i + vec2(1.0, 1.0)), u.x), u.y);
+    }
+    void main(){
+      vec2 uv = vUv;
+      float streak = noise(vec2(uv.x * 34.0, uv.y * 5.0 - uTime * 2.3));
+      streak = smoothstep(0.28, 0.85, streak);
+      float fine = noise(vec2(uv.x * 80.0, uv.y * 15.0 - uTime * 4.4));
+      float v = streak * 0.68 + fine * 0.32;
+      float edge = smoothstep(0.0, 0.14, uv.x) * (1.0 - smoothstep(0.86, 1.0, uv.x));
+      float base = mix(0.45, 1.0, smoothstep(0.0, 0.30, uv.y));
+      float top = mix(1.0, 0.72, smoothstep(0.86, 1.0, uv.y));
+      float a = v * edge * base * top;
+      a *= 0.78 + 0.22 * sin(uv.y * 24.0 - uTime * 6.5);
+      vec3 col = mix(vec3(0.80, 0.88, 0.98), vec3(0.92, 0.88, 1.04), uEnch);
+      col = mix(col, vec3(1.0, 0.95, 0.82), 0.22 * (1.0 - uEnch));
+      gl_FragColor = vec4(col, clamp(a, 0.0, 1.0) * 0.88);
+    }
+  `
+});
+const wfMesh = new THREE.Mesh(new THREE.PlaneGeometry(6.5, 19, 1, 1), waterfallMat);
+wfMesh.position.set(0, 9.9, -23.35);
+scene.add(wfMesh);
+const wfBack = new THREE.Mesh(new THREE.PlaneGeometry(8.5, 19.6, 1, 1), waterfallMat);
+wfBack.position.set(0, 9.7, -23.95);
+scene.add(wfBack);
+
+// foam sprites at base
+const foams = [];
+for (let i = 0; i < 10; i++){
+  const mat = new THREE.SpriteMaterial({ map: glowTex, color: 0xeef3f6, transparent: true, opacity: 0.3, depthWrite: false });
+  const s = new THREE.Sprite(mat);
+  const fx = -2.4 + 4.8 * hash1(i * 3.1 + 0.7);
+  const fz = -22.6 + (hash1(i * 5.3 + 1.4) - 0.5) * 1.4;
+  s.position.set(fx, 0.45 + hash1(i * 7.7) * 0.4, fz);
+  const base = 1.5 + hash1(i * 2.2 + 2.2) * 1.3;
+  s.scale.set(base, base * 0.6, 1);
+  scene.add(s);
+  foams.push({ s, base, ph: i * 1.71 });
+}
+
+// spray particles
+const SPRAY = 46;
+const spraySeeds = [];
+for (let i = 0; i < SPRAY; i++){
+  spraySeeds.push({
+    vx: (hash1(i * 7.13 + 1.7) - 0.5) * 2.8,
+    vy: 2.2 + hash1(i * 3.29 + 0.4) * 2.4,
+    vz: 0.4 + hash1(i * 5.77 + 2.9) * 2.2,
+    off: hash1(i * 9.41 + 4.2) * 1.4,
+    dur: 0.9 + hash1(i * 2.11 + 3.3) * 0.5
+  });
+}
+const sprayPos = new Float32Array(SPRAY * 3);
+const sprayGeo = new THREE.BufferGeometry();
+sprayGeo.setAttribute('position', new THREE.BufferAttribute(sprayPos, 3).setUsage(THREE.DynamicDrawUsage));
+const sprayMat = new THREE.PointsMaterial({ size: 0.45, map: glowTex, color: 0xdfe8ff, transparent: true, opacity: 0.45, depthWrite: false, blending: THREE.AdditiveBlending, sizeAttenuation: true });
+const spray = new THREE.Points(sprayGeo, sprayMat);
+spray.frustumCulled = false;
+scene.add(spray);
+
+// mist sprites
+const mists = [];
+function addMist(x, y, z, w, h, op, speed, ph){
+  const mat = new THREE.SpriteMaterial({ map: mistTex, color: 0xdccfc0, transparent: true, opacity: op, depthWrite: false, fog: true });
+  const s = new THREE.Sprite(mat);
+  s.position.set(x, y, z);
+  s.scale.set(w, h, 1);
+  scene.add(s);
+  mists.push({ s, baseX: x, baseY: y, baseOp: op, speed, ph });
+}
+addMist(0, 1.5, -16, 34, 10, 0.22, 0.05, 0.0);
+addMist(-9, 1.3, -4, 24, 8, 0.18, 0.07, 2.1);
+addMist(9, 1.6, -9, 26, 9, 0.20, 0.06, 4.2);
+addMist(0, 2.0, 3, 30, 7, 0.14, 0.045, 1.3);
+addMist(-5, 1.1, 8, 20, 6, 0.16, 0.08, 3.0);
+addMist(6, 1.6, 15.5, 28, 8, 0.15, 0.05, 5.1);
+
+// ---------- tree & branch ----------
+const trunkCurve = new THREE.CatmullRomCurve3([
+  new THREE.Vector3(-11, 0.2, 12),
+  new THREE.Vector3(-11.4, 3.0, 11.8),
+  new THREE.Vector3(-10.8, 5.9, 11.3)
+]);
+const trunk = new THREE.Mesh(new THREE.TubeGeometry(trunkCurve, 8, 0.32, 8), new THREE.MeshStandardMaterial({ color: 0x3a2f28, roughness: 0.9 }));
+trunk.castShadow = true;
+scene.add(trunk);
+const foliageMat = new THREE.MeshStandardMaterial({ color: 0x24382c, roughness: 0.9, flatShading: true });
+const foliageBlobs = [
+  [-10.8, 7.1, 11.2, 2.2], [-8.9, 6.5, 11.0, 1.6], [-12.3, 6.4, 10.8, 1.5], [-9.6, 7.7, 10.6, 1.4]
+];
+for (const [x, y, z, r] of foliageBlobs){
+  const f = new THREE.Mesh(new THREE.IcosahedronGeometry(r, 1), foliageMat);
+  f.position.set(x, y, z);
+  f.castShadow = true;
+  scene.add(f);
+}
+const branchCurve = new THREE.CatmullRomCurve3([
+  new THREE.Vector3(-10.6, 5.9, 11.2),
+  new THREE.Vector3(-8.2, 6.15, 7.3),
+  new THREE.Vector3(-5.5, 5.55, 3.7)
+]);
+const branch = new THREE.Mesh(new THREE.TubeGeometry(branchCurve, 12, 0.15, 6), new THREE.MeshStandardMaterial({ color: 0x3a2f28, roughness: 0.9 }));
+branch.castShadow = true;
+scene.add(branch);
+
+// ---------- leaf ----------
+function leafGeometry(){
+  const s = new THREE.Shape();
+  s.moveTo(0, 0);
+  s.quadraticCurveTo(0.55, 0.32, 0.08, 0.95);
+  s.quadraticCurveTo(0.0, 1.03, -0.08, 0.95);
+  s.quadraticCurveTo(-0.55, 0.32, 0, 0);
+  return new THREE.ShapeGeometry(s, 10);
+}
+const leafGeoShared = leafGeometry();
+const heroLeafMat = new THREE.MeshStandardMaterial({ color: 0xd98a2e, emissive: 0x5a2c08, emissiveIntensity: 0.35, side: THREE.DoubleSide, transparent: true, roughness: 0.6 });
+const heroLeaf = new THREE.Mesh(leafGeoShared, heroLeafMat);
+heroLeaf.scale.setScalar(0.55);
+scene.add(heroLeaf);
+
+const ambientLeafMat = new THREE.MeshStandardMaterial({ color: 0xb06a28, emissive: 0x3a1e06, emissiveIntensity: 0.3, side: THREE.DoubleSide, roughness: 0.7 });
+const ambientLeaves = [];
+for (let i = 0; i < 3; i++){
+  const m = new THREE.Mesh(leafGeoShared, ambientLeafMat);
+  m.scale.setScalar(0.34);
+  scene.add(m);
+  ambientLeaves.push({ mesh: m, sp: 0.22 + i * 0.11, off: i * 2.3, xBase: -8.5 + i * 3.4 });
+}
+
+// ---------- master ----------
+const masterGroup = new THREE.Group();
+const robeMat = new THREE.MeshStandardMaterial({ color: 0x2f2848, roughness: 0.95, emissive: 0xff9a4a, emissiveIntensity: 0 });
+const lapMat = new THREE.MeshStandardMaterial({ color: 0x241f38, roughness: 0.95 });
+const hairMat = new THREE.MeshStandardMaterial({ color: 0x171320, roughness: 0.9 });
+const robePts = [
+  new THREE.Vector2(0.02, 0.0),
+  new THREE.Vector2(0.95, 0.02),
+  new THREE.Vector2(1.02, 0.20),
+  new THREE.Vector2(0.80, 0.72),
+  new THREE.Vector2(0.54, 1.22),
+  new THREE.Vector2(0.41, 1.52),
+  new THREE.Vector2(0.43, 1.72),
+  new THREE.Vector2(0.26, 1.78)
+];
+const robe = new THREE.Mesh(new THREE.LatheGeometry(robePts, 28), robeMat);
+robe.castShadow = true;
+const lap = new THREE.Mesh(new THREE.SphereGeometry(0.85, 24, 16), lapMat);
+lap.scale.set(1.28, 0.55, 1.05);
+lap.position.y = 0.30;
+lap.castShadow = true;
+const head = new THREE.Mesh(new THREE.SphereGeometry(0.335, 22, 16), hairMat);
+head.position.y = 2.06;
+head.castShadow = true;
+const bun = new THREE.Mesh(new THREE.SphereGeometry(0.13, 12, 10), hairMat);
+bun.position.y = 2.36;
+masterGroup.add(robe, lap, head, bun);
+masterGroup.position.set(4.5, 1.02, 5.5);
+scene.add(masterGroup);
+
+const ringMats = [];
+const headPartials = [];
+for (let i = 0; i < 3; i++){
+  const mat = new THREE.MeshBasicMaterial({ color: 0xffd9a0, transparent: true, opacity: 0, blending: THREE.AdditiveBlending, depthWrite: false });
+  const ring = new THREE.Mesh(new THREE.TorusGeometry(0.5, 0.05, 8, 40), mat);
+  ring.rotation.x = Math.PI / 2;
+  ring.position.y = 3.0;
+  ringMats.push(mat);
+  headPartials.push(ring);
+  masterGroup.add(ring);
+}
+const beamMat = new THREE.MeshBasicMaterial({ map: beamTex, transparent: true, opacity: 0, blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide });
+const beam = new THREE.Mesh(new THREE.PlaneGeometry(1.15, 5.6), beamMat);
+beam.position.y = 4.55;
+masterGroup.add(beam);
+
+// ---------- wisp & trail ----------
+const wispMat = new THREE.SpriteMaterial({ map: glowTex, color: 0xfff2cd, transparent: true, opacity: 0, blending: THREE.AdditiveBlending, depthWrite: false });
+const wisp = new THREE.Sprite(wispMat);
+wisp.scale.setScalar(0.9);
+scene.add(wisp);
+const wispTrail = [];
+for (let i = 0; i < 7; i++){
+  const mat = new THREE.SpriteMaterial({ map: glowTex, color: 0xffe9b8, transparent: true, opacity: 0, blending: THREE.AdditiveBlending, depthWrite: false });
+  const s = new THREE.Sprite(mat);
+  s.scale.setScalar(0.5);
+  scene.add(s);
+  wispTrail.push({ s, mat, pos: new THREE.Vector3(4.5, 3.4, 5.5) });
+}
+
+// ---------- splash rings & flash ----------
+const splashRings = [];
+for (let i = 0; i < 3; i++){
+  const mat = new THREE.MeshBasicMaterial({ color: 0xbfe4ff, transparent: true, opacity: 0, blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide });
+  const ring = new THREE.Mesh(new THREE.RingGeometry(0.45, 0.56, 64), mat);
+  ring.rotation.x = -Math.PI / 2;
+  ring.position.set(IMPACT.x, 0.06 + i * 0.012, IMPACT.y);
+  scene.add(ring);
+  splashRings.push(ring);
+}
+const flashMat = new THREE.SpriteMaterial({ map: glowTex, color: 0xdff2ff, transparent: true, opacity: 0, blending: THREE.AdditiveBlending, depthWrite: false });
+const flash = new THREE.Sprite(flashMat);
+flash.position.set(IMPACT.x, 0.5, IMPACT.y);
+flash.scale.setScalar(2.0);
+scene.add(flash);
+
+// ---------- motes ----------
+const MOTES = 130;
+const moteSeeds = new Float32Array(MOTES);
+const motePos = new Float32Array(MOTES * 3);
+const moteAlpha = new Float32Array(MOTES);
+const moteSize = new Float32Array(MOTES);
+const moteWarm = new Float32Array(MOTES);
+for (let i = 0; i < MOTES; i++){
+  moteSeeds[i] = hash1(i * 7.13 + 1.7);
+  motePos[i * 3 + 1] = -50;
+  moteAlpha[i] = 0;
+  moteSize[i] = 0.35 + hash1(i * 3.33 + 2.0) * 0.85;
+  moteWarm[i] = hash1(i * 1.91 + 5.5);
+}
+const moteGeo = new THREE.BufferGeometry();
+moteGeo.setAttribute('position', new THREE.BufferAttribute(motePos, 3).setUsage(THREE.DynamicDrawUsage));
+moteGeo.setAttribute('aAlpha', new THREE.BufferAttribute(moteAlpha, 1).setUsage(THREE.DynamicDrawUsage));
+moteGeo.setAttribute('aSize', new THREE.BufferAttribute(moteSize, 1));
+moteGeo.setAttribute('aWarm', new THREE.BufferAttribute(moteWarm, 1));
+const moteMat = new THREE.ShaderMaterial({
+  transparent: true,
+  depthWrite: false,
+  blending: THREE.AdditiveBlending,
+  vertexShader: `
+    attribute float aAlpha;
+    attribute float aSize;
+    attribute float aWarm;
+    varying float vAlpha;
+    varying float vWarm;
+    void main(){
+      vAlpha = aAlpha;
+      vWarm = aWarm;
+      vec4 mv = modelViewMatrix * vec4(position, 1.0);
+      gl_Position = projectionMatrix * mv;
+      gl_PointSize = aSize * (200.0 / -mv.z);
+    }
+  `,
+  fragmentShader: `
+    varying float vAlpha;
+    varying float vWarm;
+    void main(){
+      vec2 c = gl_PointCoord - 0.5;
+      float d = length(c);
+      float a = (1.0 - smoothstep(0.05, 0.5, d)) * vAlpha;
+      if (a < 0.02) discard;
+      vec3 col = mix(vec3(0.62, 0.82, 1.0), vec3(1.0, 0.82, 0.5), vWarm);
+      gl_FragColor = vec4(col, a);
+    }
+  `
+});
+const motes = new THREE.Points(moteGeo, moteMat);
+motes.frustumCulled = false;
+scene.add(motes);
+
+// ---------- palettes ----------
+const C = {
+  sunDawn: new THREE.Color(0xffd9a6), sunNight: new THREE.Color(0x8fa0ff),
+  hemiSkyDawn: new THREE.Color(0xffe3c0), hemiSkyNight: new THREE.Color(0x2a3560),
+  hemiGroundDawn: new THREE.Color(0x27312c), hemiGroundNight: new THREE.Color(0x0e1420),
+  fogDawn: new THREE.Color(0xe8c9a8), fogNight: new THREE.Color(0x2b2340),
+  deepDawn: new THREE.Color(0x0b1a26), deepNight: new THREE.Color(0x050a1a),
+  reflDawn: new THREE.Color(0x74808e), reflNight: new THREE.Color(0x1a2040),
+  cliffDawn: new THREE.Color(0x4a4753), cliffNight: new THREE.Color(0x181c2b),
+  shoreDawn: new THREE.Color(0x2a332b), shoreNight: new THREE.Color(0x0c1210),
+  mistDawn: new THREE.Color(0xdccfc0), mistNight: new THREE.Color(0x4a4468)
+};
+
+const camAPos = new THREE.Vector3(0, 4.8, 23.5);
+const camALook = new THREE.Vector3(0, 5.6, -8);
+const camBPos = new THREE.Vector3(8.6, 3.2, 10.8);
+const camBLook = new THREE.Vector3(0.2, 1.5, 3.6);
+const camPos = new THREE.Vector3();
+const camLook = new THREE.Vector3();
+const wispA = new THREE.Vector3(4.5, 3.6, 5.5);
+const wispB = new THREE.Vector3(IMPACT.x, 1.0, IMPACT.y);
+const masterTopWorld = new THREE.Vector3();
+
+let startTime = null;
+function animate(now){
+  requestAnimationFrame(animate);
+  if (startTime === null) startTime = now;
+  const elapsed = Math.max(0, (now - startTime) / 1000);
+  const t = elapsed % LOOP;
+  const ench = sstep(16.5, 22.5, t) * (1 - sstep(39, 46.5, t));
+  const wCam = sstep(15.5, 23, t) * (1 - sstep(38.5, 46, t));
+  const uNight = sstep(17, 23.5, t) * (1 - sstep(40, 46.5, t));
+
+  // ---- palette / light ----
+  sun.color.lerpColors(C.sunDawn, C.sunNight, uNight);
+  sun.intensity = lerp(2.2, 0.6, uNight);
+  hemi.color.lerpColors(C.hemiSkyDawn, C.hemiSkyNight, uNight);
+  hemi.groundColor.lerpColors(C.hemiGroundDawn, C.hemiGroundNight, uNight);
+  hemi.intensity = lerp(0.85, 0.55, uNight);
+  fill.intensity = lerp(0.35, 0.18, uNight);
+  scene.fog.color.lerpColors(C.fogDawn, C.fogNight, uNight);
+  renderer.toneMappingExposure = lerp(1.12, 1.0, uNight);
+  cliffMat.color.lerpColors(C.cliffDawn, C.cliffNight, uNight);
+  shoreMat.color.lerpColors(C.shoreDawn, C.shoreNight, uNight);
+  for (const r of ridges){
+    r.mat.color.lerpColors(r.dawn, r.night, uNight);
+  }
+
+  // ---- sky ----
+  skyUniforms.uTime.value = t;
+  skyUniforms.uNight.value = uNight;
+
+  // ---- water ----
+  waterUniforms.uTime.value = t;
+  waterUniforms.uImpactGlow.value = ench;
+  waterUniforms.uFogColor.value.copy(scene.fog.color);
+  waterUniforms.uLightColor.value.copy(sun.color);
+  waterUniforms.uDeep.value.lerpColors(C.deepDawn, C.deepNight, uNight);
+  waterUniforms.uRefl.value.lerpColors(C.reflDawn, C.reflNight, uNight);
+
+  // ---- waterfall ----
+  waterfallUniforms.uTime.value = elapsed;
+  waterfallUniforms.uEnch.value = ench;
+
+  // ---- master ----
+  const levitate = ench * (0.22 + 0.12 * Math.sin(elapsed * 1.7));
+  masterGroup.position.y = 1.02 + levitate;
+  masterGroup.scale.y = 1 + 0.022 * Math.sin(elapsed * 0.9);
+  robeMat.emissiveIntensity = ench * 0.45;
+  heroLeafMat.emissiveIntensity = 0.35 + ench * 0.5;
+
+  masterTopWorld.set(masterGroup.position.x, masterGroup.position.y + 2.55, masterGroup.position.z);
+  masterGlow.position.set(masterTopWorld.x, masterTopWorld.y + 0.3, masterTopWorld.z);
+  masterGlow.intensity = ench * 7;
+  impactGlow.position.set(IMPACT.x, 1.2, IMPACT.y);
+  impactGlow.intensity = ench * 9;
+
+  for (let i = 0; i < 3; i++){
+    const phase = (elapsed * 0.32 + i / 3) % 1;
+    headPartials[i].position.y = 2.45 + phase * 3.2;
+    headPartials[i].scale.setScalar(1 + phase * 1.5);
+    headPartials[i].rotation.z = elapsed * 0.8 + i * 2.1;
+    ringMats[i].opacity = ench * Math.sin(phase * Math.PI) * 0.75;
+  }
+  beamMat.opacity = ench * 0.55;
+  beam.scale.x = 1 + 0.22 * Math.sin(elapsed * 2.2);
+  beam.rotation.y = elapsed * 0.35;
+
+  // ---- wisp ----
+  const p = (t - 18.2) / 5.4;
+  const wispOn = p > 0 && p < 1;
+  const brightness = wispOn ? ench * Math.sin(Math.min(Math.max(p, 0), 1) * Math.PI) : 0;
+  if (wispOn){
+    wisp.position.lerpVectors(wispA, wispB, easeInOut(p));
+    wisp.material.opacity = brightness;
+    wisp.scale.setScalar(0.7 + 0.8 * Math.sin(p * Math.PI));
+  } else {
+    wisp.material.opacity = 0;
+  }
+  for (let i = 0; i < wispTrail.length; i++){
+    const tr = wispTrail[i];
+    if (i === 0) tr.pos.copy(wisp.position);
+    else tr.pos.copy(wispTrail[i - 1].pos);
+    tr.s.position.copy(tr.pos);
+    tr.mat.opacity = brightness * Math.max(0, 0.42 - i * 0.055);
+    tr.s.scale.setScalar(Math.max(0.12, 0.5 - i * 0.055));
+  }
+
+  // ---- motes ----
+  for (let i = 0; i < MOTES; i++){
+    const seed = moteSeeds[i];
+    const start = 18.4 + seed * 1.5;
+    const age = t - start;
+    if (age < 0 || age > 13 || ench <= 0.02){
+      motePos[i * 3 + 1] = -50;
+      moteAlpha[i] = 0;
+      continue;
+    }
+    const phase = age / 13;
+    const ang = seed * 6.283 + t * 0.5 + phase * 6.0;
+    const r = 0.35 + phase * 2.8;
+    motePos[i * 3] = IMPACT.x + Math.cos(ang) * r;
+    motePos[i * 3 + 1] = 0.4 + phase * 7.0;
+    motePos[i * 3 + 2] = IMPACT.y + Math.sin(ang) * r * 0.7;
+    moteAlpha[i] = ench * Math.min(phase * 6, 1) * (1 - phase);
+  }
+  moteGeo.attributes.position.needsUpdate = true;
+  moteGeo.attributes.aAlpha.needsUpdate = true;
+
+  // ---- spray ----
+  for (let i = 0; i < SPRAY; i++){
+    const sd = spraySeeds[i];
+    const age = (elapsed + sd.off) % sd.dur;
+    const x = 0 + sd.vx * age;
+    const y = 0.9 + sd.vy * age - 4.9 * age * age;
+    const z = -22.6 + sd.vz * age;
+    sprayPos[i * 3] = x;
+    sprayPos[i * 3 + 1] = y < 0.04 ? -20 : y;
+    sprayPos[i * 3 + 2] = z;
+  }
+  sprayGeo.attributes.position.needsUpdate = true;
+  sprayMat.opacity = 0.38 + ench * 0.35;
+
+  // ---- foam ----
+  for (let i = 0; i < foams.length; i++){
+    const f = foams[i];
+    const pulse = Math.sin(elapsed * 5.1 + f.ph);
+    f.s.material.opacity = 0.26 + 0.10 * pulse + ench * 0.14;
+    f.s.scale.set(f.base * (1 + 0.14 * pulse), f.base * 0.6 * (1 + 0.1 * pulse), 1);
+  }
+
+  // ---- mist ----
+  for (let i = 0; i < mists.length; i++){
+    const m = mists[i];
+    m.s.position.x = m.baseX + Math.sin(elapsed * m.speed + m.ph) * 2.2;
+    m.s.material.opacity = m.baseOp + ench * 0.10 + 0.03 * Math.sin(elapsed * 0.9 + m.ph);
+    m.s.material.color.lerpColors(C.mistDawn, C.mistNight, uNight);
+  }
+
+  // ---- splash rings & flash ----
+  const age = t - T_HIT;
+  for (let i = 0; i < 3; i++){
+    const phase = (age - i * 0.35) / 1.7;
+    if (phase < 0 || phase > 1){
+      splashRings[i].material.opacity = 0;
+      continue;
+    }
+    const s = 0.35 + phase * 2.6;
+    splashRings[i].scale.setScalar(s);
+    splashRings[i].material.opacity = (1 - phase) * 0.95;
+  }
+  const flashAge = t - T_HIT;
+  const flashA = flashAge >= 0 ? Math.max(0, 1 - flashAge / 0.9) : 0;
+  flashMat.opacity = flashA * 0.85;
+  flash.scale.setScalar(2.0 + Math.max(0, flashAge) * 3.5);
+
+  // ---- hero leaf ----
+  if (t < T_DETACH){
+    const sway = Math.sin(elapsed * 1.4);
+    heroLeaf.position.set(LEAF_TIP.x + sway * 0.05, LEAF_TIP.y - 0.5 + Math.sin(elapsed * 1.1) * 0.05, LEAF_TIP.z + Math.cos(elapsed * 1.2) * 0.05);
+    heroLeaf.rotation.set(-Math.PI / 2 + 0.55 + sway * 0.18, 0, Math.sin(elapsed * 0.9) * 0.15);
+    heroLeafMat.opacity = sstep(0.0, 1.5, t);
+    heroLeaf.scale.setScalar(0.55 * (0.85 + 0.15 * sstep(0.0, 1.5, t)));
+  } else if (t < T_HIT){
+    const tt = t - T_DETACH;
+    const drop = 1.11 * tt * tt;
+    heroLeaf.position.set(LEAF_TIP.x + Math.sin(tt * 3.1) * 0.38, LEAF_TIP.y - 0.5 - drop, LEAF_TIP.z + Math.cos(tt * 2.3) * 0.30);
+    heroLeaf.rotation.set(-Math.PI / 2 + 0.35 + tt * 1.4, tt * 0.9, Math.sin(tt * 2.6) * 0.4);
+    heroLeafMat.opacity = 1;
+    heroLeaf.scale.setScalar(0.55);
+  } else if (t < 46.5){
+    const drift = t - T_HIT;
+    heroLeaf.position.set(LEAF_TIP.x + 0.15 + Math.sin(drift * 0.35) * 0.3, 0.10 + Math.sin(elapsed * 1.5) * 0.045, LEAF_TIP.z + Math.cos(drift * 0.28) * 0.25);
+    heroLeaf.rotation.set(-Math.PI / 2 + 0.06 * Math.sin(elapsed * 1.5), drift * 0.12, 0.35 * Math.sin(elapsed * 0.8));
+    heroLeafMat.opacity = 1;
+    heroLeaf.scale.setScalar(0.55);
+  } else {
+    const f = sstep(46.5, 47.6, t);
+    heroLeafMat.opacity = 1 - f;
+    heroLeaf.scale.setScalar(0.55 * (1 - f * 0.7));
+    heroLeaf.position.y = 0.1;
+  }
+
+  // ---- ambient leaves ----
+  for (let i = 0; i < ambientLeaves.length; i++){
+    const L = ambientLeaves[i];
+    const tt = elapsed * L.sp + L.off;
+    L.mesh.position.set(L.xBase + Math.sin(tt) * 2.6, 1.7 + Math.sin(tt * 1.6) * 0.9, 8.5 + Math.cos(tt * 0.8) * 2.2);
+    L.mesh.rotation.set(Math.sin(tt * 2.2) * 0.7, tt * 1.4, Math.cos(tt * 1.9) * 0.5);
+  }
+
+  // ---- camera ----
+  camPos.lerpVectors(camAPos, camBPos, wCam);
+  camPos.x += Math.sin(t * TWO_PI / LOOP + 0.7) * 0.9 * (1 - wCam * 0.55);
+  camPos.y += Math.sin(t * TWO_PI / LOOP * 2.0 + 2.0) * 0.26 * (1 - wCam * 0.5);
+  camPos.z += Math.cos(t * TWO_PI / LOOP + 4.0) * 0.35 * (1 - wCam * 0.6);
+  camLook.lerpVectors(camALook, camBLook, wCam);
+  camLook.x += Math.sin(t * TWO_PI / LOOP + 1.3) * 0.35;
+  camera.position.copy(camPos);
+  camera.lookAt(camLook);
+
+  sky.position.copy(camera.position);
+
+  renderer.render(scene, camera);
+}
+requestAnimationFrame(animate);
+
+window.addEventListener('resize', () => {
+  camera.aspect = window.innerWidth / window.innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(window.innerWidth, window.innerHeight);
+});
+</script>
+</body>
+</html>

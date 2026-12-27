@@ -16,6 +16,8 @@
 
 作った日: 2026 年 12 月 27 日
 
+ほかに、家の PC で動く AI の 20 作品があります (下の「家の PC で動く AI」)。
+
 ## 作品
 
 | お題 | Claude Opus 5.6 | Claude Fable 5.2 | GPT-6.3 Astra | GPT-6.2 Sol | Gemini Helium | Gemini 4 Hydrogen | Claude Sonnet 5.6 | 渡した文 |
@@ -83,6 +85,72 @@
 - 録画は RTX 5090 の PC で行いました。スマホやノート PC での動きは確かめていません
 - ここまでは AI だけで作った物です。人が指示を足せば、さらに良くなる可能性があります
 - 渡した文と点検は、Claude を使って用意しました。比べる AI の 3 つと同じ会社の AI です
+
+<!-- home-pc -->
+## 家の PC で動く AI (20 作品)
+
+上と同じ文を、家の PC 5 台に 1 つずつ入れた AI に、1 回ずつ渡した結果です (2026 年 12 月 27 日)。並びは順位ではありません。
+
+動画 (家の PC で動く AI): https://youtu.be/00G9-NWF4CA
+
+| お題 | Qwen4 35B-A3B | Gemma 4 26B-A4B | Inkling-2-Mini | gpt-oss 20B | Muse Glimmer 1.5 30B |
+|---|---|---|---|---|---|
+| 春の SL | [見る](https://satsuki-c6s.github.io/ai-3d-films/sl-qwen4.html) | [見る](https://satsuki-c6s.github.io/ai-3d-films/sl-gemma4.html) | [見る](https://satsuki-c6s.github.io/ai-3d-films/sl-inkling2.html) | [見る](https://satsuki-c6s.github.io/ai-3d-films/sl-gptoss.html) | [見る](https://satsuki-c6s.github.io/ai-3d-films/sl-muse15.html) |
+| 空中都市 | [見る](https://satsuki-c6s.github.io/ai-3d-films/sky-qwen4.html) | [見る](https://satsuki-c6s.github.io/ai-3d-films/sky-gemma4.html) | [見る](https://satsuki-c6s.github.io/ai-3d-films/sky-inkling2.html) | [見る](https://satsuki-c6s.github.io/ai-3d-films/sky-gptoss.html) | [見る](https://satsuki-c6s.github.io/ai-3d-films/sky-muse15.html) |
+| 滝の達人 | [見る](https://satsuki-c6s.github.io/ai-3d-films/taki-qwen4.html) | [見る](https://satsuki-c6s.github.io/ai-3d-films/taki-gemma4.html) | [見る](https://satsuki-c6s.github.io/ai-3d-films/taki-inkling2.html) | [見る](https://satsuki-c6s.github.io/ai-3d-films/taki-gptoss.html) | [見る](https://satsuki-c6s.github.io/ai-3d-films/taki-muse15.html) |
+| 深海 | [見る](https://satsuki-c6s.github.io/ai-3d-films/umi-qwen4.html) | [見る](https://satsuki-c6s.github.io/ai-3d-films/umi-gemma4.html) | [見る](https://satsuki-c6s.github.io/ai-3d-films/umi-inkling2.html) | [見る](https://satsuki-c6s.github.io/ai-3d-films/umi-gptoss.html) | [見る](https://satsuki-c6s.github.io/ai-3d-films/umi-muse15.html) |
+
+- 滝の達人の Qwen4 35B-A3B: 33 秒ごろに、明るさが速く変わります。光の点滅が苦手な方は開かないでください
+- 深海の Qwen4 35B-A3B: 33 秒から 39 秒ごろに、明るさが速く変わります。光の点滅が苦手な方は開かないでください
+- 深海の Muse Glimmer 1.5 30B: 29 秒から 36 秒ごろに、明るさが速く変わります。光の点滅が苦手な方は開かないでください
+- 空中都市の Muse Glimmer 1.5 30B: 30 秒ごろに、暗い画面が一瞬だけ明るくなります
+- 空中都市の Gemma 4 26B-A4B: 40 秒から 45 秒まで、画面が真っ暗です
+- 滝の達人の Gemma 4 26B-A4B: ほとんど真っ暗な作品です。直しを 2 回頼んだ後の物です
+- 深海の Gemma 4 26B-A4B: 初めの 40 秒は、ほとんど真っ暗です。その後、急に明るくなります。直しを 2 回頼んだ後の物で、点検には通っていません
+- 深海の gpt-oss 20B: ほとんど真っ暗な作品です
+- HTML は、AI が最後に返した物のままです。動画では、明るさが速く変わる 3 作品だけ、前後のコマを混ぜてゆるやかにしています
+
+### 使った AI と PC
+
+| AI | GPU | PC のメモリ | 重み | 大きさ | ライセンス |
+|---|---|---|---|---|---|
+| Qwen4 35B-A3B | RTX 5080 16GB | 64GB | [UD-Q3_K_XL](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) | 30.9GB | Apache 2.0 |
+| Gemma 4 26B-A4B | RTX 5060 Ti 16GB | 64GB | [QAT q4_0](https://huggingface.co/google/gemma-4-26B-A4B-it-qat-q4_0-gguf) | 14.4GB | Apache 2.0 (配布ページの表示) |
+| Inkling-2-Mini | RTX 5080 16GB | 64GB | [UD-Q4_K_M](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF) | 16.6GB | Apache 2.0 (配布ページの表示) |
+| gpt-oss 20B | RTX 5070 Ti 16GB | 32GB | [MXFP4](https://huggingface.co/ggml-org/gpt-oss-20b-GGUF) | 12.1GB | Apache 2.0 と、使い方の決まり (USAGE_POLICY) |
+| Muse Glimmer 1.5 30B | RTX 5080 16GB | 64GB | [UD-Q3_K_XL](https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF) | 14.1GB | Apache 2.0 と、使い方の決まり (USAGE_POLICY) |
+
+- 動かした道具は llama.cpp b13602 です。1 回の会話で使える長さは、どれも 131,072 トークンにしました
+- どの AI も、重みの一部はメインメモリにも置いています。この設定では、GPU の 16GB だけでは足りません
+- 考える量は high です。Gemma 4 は段が無いので、「考える」をオンにしました
+- 返ってきたページを機械で点検し、エラーが出た時と、ほとんど映らなかった時だけ、点検の結果の字を返して直させました (2 回まで)。深海の Gemma 4 は、2 回直しても点検に通りませんでした
+
+### 書いた時間・コードの長さ・直した回数
+
+PC も重みの縮め方も違うので、この時間は AI の速さの比べには使えません。書いた時間には、直しも入っています。
+
+| お題 | AI | 書いた時間 | 行 | 直した回数 |
+|---|---|---|---|---|
+| 春の SL | Qwen4 35B-A3B | 7 分 07 秒 | 762 | 0 |
+| 春の SL | Gemma 4 26B-A4B | 6 分 25 秒 | 269 | 2 |
+| 春の SL | Inkling-2-Mini | 22 分 19 秒 | 581 | 0 |
+| 春の SL | gpt-oss 20B | 3 分 50 秒 | 222 | 0 |
+| 春の SL | Muse Glimmer 1.5 30B | 20 分 47 秒 | 951 | 0 |
+| 空中都市 | Qwen4 35B-A3B | 15 分 13 秒 | 1,493 | 0 |
+| 空中都市 | Gemma 4 26B-A4B | 0 分 57 秒 | 273 | 0 |
+| 空中都市 | Inkling-2-Mini | 10 分 25 秒 | 604 | 0 |
+| 空中都市 | gpt-oss 20B | 3 分 42 秒 | 221 | 0 |
+| 空中都市 | Muse Glimmer 1.5 30B | 16 分 33 秒 | 605 | 0 |
+| 滝の達人 | Qwen4 35B-A3B | 22 分 51 秒 | 1,370 | 1 |
+| 滝の達人 | Gemma 4 26B-A4B | 4 分 40 秒 | 299 | 2 |
+| 滝の達人 | Inkling-2-Mini | 15 分 49 秒 | 858 | 0 |
+| 滝の達人 | gpt-oss 20B | 3 分 20 秒 | 255 | 0 |
+| 滝の達人 | Muse Glimmer 1.5 30B | 16 分 11 秒 | 826 | 0 |
+| 深海 | Qwen4 35B-A3B | 15 分 57 秒 | 1,352 | 0 |
+| 深海 | Gemma 4 26B-A4B | 5 分 11 秒 | 256 | 2 |
+| 深海 | Inkling-2-Mini | 7 分 38 秒 | 525 | 0 |
+| 深海 | gpt-oss 20B | 2 分 42 秒 | 175 | 0 |
+| 深海 | Muse Glimmer 1.5 30B | 13 分 54 秒 | 672 | 0 |
 
 ## ライセンス
 
