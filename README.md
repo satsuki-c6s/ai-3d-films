@@ -4,6 +4,9 @@
 
 ブラウザで見る: https://satsuki-c6s.github.io/ai-3d-films/
 
+動画 (春の SL): https://youtu.be/PfBgucIiw5U
+
+動画 (空中都市): https://youtu.be/eN4oFX3t72I
 
 作った日: 2026 年 12 月 27 日
 
