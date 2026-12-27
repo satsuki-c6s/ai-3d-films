@@ -1,0 +1,2355 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title></title>
+<style>
+  *, *::before, *::after {
+    margin: 0;
+    padding: 0;
+    box-sizing: border-box;
+  }
+  html, body {
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: #030507;
+  }
+  canvas {
+    display: block;
+    width: 100vw;
+    height: 100vh;
+  }
+</style>
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
+  }
+}
+</script>
+</head>
+<body>
+<script type="module">
+import * as THREE from 'three';
+import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
+
+// ============================================================================
+// 1. DETERMINISTIC MATH & PROCEDURAL NOISE
+// ============================================================================
+const DURATION = 50.0;
+
+const clamp = (v, min, max) => Math.max(min, Math.min(max, v));
+const lerp = (a, b, t) => a + (b - a) * t;
+const smoothstep = (e0, e1, x) => {
+  const t = clamp((x - e0) / (e1 - e0), 0, 1);
+  return t * t * (3 - 2 * t);
+};
+const smootherstep = (e0, e1, x) => {
+  const t = clamp((x - e0) / (e1 - e0), 0, 1);
+  return t * t * t * (t * (t * 6 - 15) + 10);
+};
+const remap = (v, inMin, inMax, outMin, outMax) =>
+  lerp(outMin, outMax, smoothstep(inMin, inMax, v));
+
+function hash2(x, y) {
+  const s = Math.sin(x * 127.1 + y * 311.7) * 43758.5453123;
+  return s - Math.floor(s);
+}
+
+function noise2(x, y) {
+  const ix = Math.floor(x), iy = Math.floor(y);
+  const fx = x - ix, fy = y - iy;
+  const ux = fx * fx * (3 - 2 * fx);
+  const uy = fy * fy * (3 - 2 * fy);
+  const a = hash2(ix, iy);
+  const b = hash2(ix + 1, iy);
+  const c = hash2(ix, iy + 1);
+  const d = hash2(ix + 1, iy + 1);
+  return lerp(lerp(a, b, ux), lerp(c, d, ux), uy);
+}
+
+function fbm2(x, y, octaves = 5) {
+  let val = 0, amp = 0.5, freq = 1;
+  for (let i = 0; i < octaves; i++) {
+    val += amp * noise2(x * freq, y * freq);
+    freq *= 2.03;
+    amp *= 0.5;
+  }
+  return val;
+}
+
+function seededRandom(seed) {
+  let s = seed % 2147483647;
+  if (s <= 0) s += 2147483646;
+  return () => {
+    s = (s * 16807) % 2147483647;
+    return (s - 1) / 2147483646;
+  };
+}
+
+// ============================================================================
+// 2. PROCEDURAL PBR TEXTURES
+// ============================================================================
+function heightToNormalCanvas(heightData, size, strength = 2.5) {
+  const canvas = document.createElement('canvas');
+  canvas.width = canvas.height = size;
+  const ctx = canvas.getContext('2d');
+  const img = ctx.createImageData(size, size);
+  const d = img.data;
+  const idx = (x, y) => ((y + size) % size) * size + ((x + size) % size);
+  for (let y = 0; y < size; y++) {
+    for (let x = 0; x < size; x++) {
+      const tl = heightData[idx(x - 1, y - 1)];
+      const t  = heightData[idx(x, y - 1)];
+      const tr = heightData[idx(x + 1, y - 1)];
+      const l  = heightData[idx(x - 1, y)];
+      const r  = heightData[idx(x + 1, y)];
+      const bl = heightData[idx(x - 1, y + 1)];
+      const b  = heightData[idx(x, y + 1)];
+      const br = heightData[idx(x + 1, y + 1)];
+      const dx = (tr + 2 * r + br) - (tl + 2 * l + bl);
+      const dy = (bl + 2 * b + br) - (tl + 2 * t + tr);
+      let nx = -dx * strength, ny = -dy * strength, nz = 1.0;
+      const len = Math.hypot(nx, ny, nz);
+      nx /= len; ny /= len; nz /= len;
+      const o = (y * size + x) * 4;
+      d[o]     = Math.round((nx * 0.5 + 0.5) * 255);
+      d[o + 1] = Math.round((ny * 0.5 + 0.5) * 255);
+      d[o + 2] = Math.round((nz * 0.5 + 0.5) * 255);
+      d[o + 3] = 255;
+    }
+  }
+  ctx.putImageData(img, 0, 0);
+  return canvas;
+}
+
+function makeCanvasTex(canvas, repeatX = 1, repeatY = 1, isColor = true) {
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
+  tex.repeat.set(repeatX, repeatY);
+  if (isColor) tex.colorSpace = THREE.SRGBColorSpace;
+  tex.anisotropy = 8;
+  return tex;
+}
+
+function createRockTextures() {
+  const size = 512;
+  const cCol = document.createElement('canvas');
+  const cRough = document.createElement('canvas');
+  cCol.width = cCol.height = cRough.width = cRough.height = size;
+  const ctxC = cCol.getContext('2d');
+  const ctxR = cRough.getContext('2d');
+  const imgC = ctxC.createImageData(size, size);
+  const imgR = ctxR.createImageData(size, size);
+  const heights = new Float32Array(size * size);
+
+  for (let y = 0; y < size; y++) {
+    for (let x = 0; x < size; x++) {
+      const u = (x / size) * 8;
+      const v = (y / size) * 8;
+      // Seamless-like multi-scale basalt strata + micro fractures
+      const strata = fbm2(u * 0.7, v * 2.4 + fbm2(u, v, 3) * 1.4, 5);
+      const cracks = Math.abs(fbm2(u * 2.5 + 11.3, v * 2.5 + 4.1, 4) - 0.5) * 2.0;
+      const crackMask = smoothstep(0.04, 0.22, cracks);
+      const h = strata * 0.7 + crackMask * 0.3;
+      heights[y * size + x] = h;
+
+      const moss = smoothstep(0.58, 0.80, fbm2(u * 1.3 + 21.7, v * 1.3 + 9.2, 4));
+      const base = 26 + h * 48 * crackMask;
+      const r = lerp(base * 0.90, 34, moss * 0.65);
+      const g = lerp(base * 0.98, 56, moss * 0.75);
+      const b = lerp(base * 1.08, 28, moss * 0.65);
+
+      const o = (y * size + x) * 4;
+      imgC.data[o] = clamp(r, 0, 255);
+      imgC.data[o + 1] = clamp(g, 0, 255);
+      imgC.data[o + 2] = clamp(b, 0, 255);
+      imgC.data[o + 3] = 255;
+
+      const rough = lerp(lerp(0.32, 0.78, h), 0.88, moss);
+      const rv = Math.round(rough * 255);
+      imgR.data[o] = imgR.data[o + 1] = imgR.data[o + 2] = rv;
+      imgR.data[o + 3] = 255;
+    }
+  }
+  ctxC.putImageData(imgC, 0, 0);
+  ctxR.putImageData(imgR, 0, 0);
+  const cNorm = heightToNormalCanvas(heights, size, 3.8);
+
+  return {
+    map: makeCanvasTex(cCol, 4, 4, true),
+    normalMap: makeCanvasTex(cNorm, 4, 4, false),
+    roughnessMap: makeCanvasTex(cRough, 4, 4, false),
+  };
+}
+
+function createFabricTextures(rBase, gBase, bBase, weaveScale = 64) {
+  const size = 256;
+  const cCol = document.createElement('canvas');
+  cCol.width = cCol.height = size;
+  const ctx = cCol.getContext('2d');
+  const img = ctx.createImageData(size, size);
+  const heights = new Float32Array(size * size);
+
+  for (let y = 0; y < size; y++) {
+    for (let x = 0; x < size; x++) {
+      const wx = Math.sin((x / size) * Math.PI * weaveScale);
+      const wy = Math.sin((y / size) * Math.PI * weaveScale);
+      const twill = Math.sin(((x + y) / size) * Math.PI * weaveScale * 0.5);
+      const macro = fbm2((x / size) * 6, (y / size) * 6, 3);
+      const h = 0.5 + 0.18 * wx * wy + 0.12 * twill + 0.15 * macro;
+      heights[y * size + x] = h;
+      const shade = 0.82 + h * 0.34;
+      const o = (y * size + x) * 4;
+      img.data[o] = clamp(rBase * shade, 0, 255);
+      img.data[o + 1] = clamp(gBase * shade, 0, 255);
+      img.data[o + 2] = clamp(bBase * shade, 0, 255);
+      img.data[o + 3] = 255;
+    }
+  }
+  ctx.putImageData(img, 0, 0);
+  const cNorm = heightToNormalCanvas(heights, size, 1.8);
+  return {
+    map: makeCanvasTex(cCol, 4, 4, true),
+    normalMap: makeCanvasTex(cNorm, 4, 4, false),
+  };
+}
+
+function createBarkTextures() {
+  const size = 256;
+  const cCol = document.createElement('canvas');
+  cCol.width = cCol.height = size;
+  const ctx = cCol.getContext('2d');
+  const img = ctx.createImageData(size, size);
+  const heights = new Float32Array(size * size);
+  for (let y = 0; y < size; y++) {
+    for (let x = 0; x < size; x++) {
+      const u = (x / size) * 10;
+      const v = (y / size) * 3;
+      const h = fbm2(u + fbm2(u, v, 2) * 0.6, v, 4);
+      heights[y * size + x] = h;
+      const lichen = smoothstep(0.65, 0.82, fbm2(u * 0.5 + 5, v * 1.4 + 2, 3));
+      const o = (y * size + x) * 4;
+      img.data[o] = lerp(28 + h * 45, 58, lichen * 0.5);
+      img.data[o + 1] = lerp(22 + h * 36, 70, lichen * 0.5);
+      img.data[o + 2] = lerp(19 + h * 30, 44, lichen * 0.5);
+      img.data[o + 3] = 255;
+    }
+  }
+  ctx.putImageData(img, 0, 0);
+  const cNorm = heightToNormalCanvas(heights, size, 3.0);
+  return {
+    map: makeCanvasTex(cCol, 2, 4, true),
+    normalMap: makeCanvasTex(cNorm, 2, 4, false),
+  };
+}
+
+function createMapleLeafTexture() {
+  const size = 256;
+  const canvas = document.createElement('canvas');
+  canvas.width = canvas.height = size;
+  const ctx = canvas.getContext('2d');
+  const grad = ctx.createRadialGradient(size * 0.5, size * 0.65, 10, size * 0.5, size * 0.45, size * 0.55);
+  grad.addColorStop(0.0, '#f39c38');
+  grad.addColorStop(0.32, '#d83a1e');
+  grad.addColorStop(0.75, '#a81812');
+  grad.addColorStop(1.0, '#6a0c0a');
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, size, size);
+
+  // Delicate veins
+  ctx.strokeStyle = 'rgba(255, 200, 110, 0.36)';
+  ctx.lineWidth = 2.0;
+  const baseX = size * 0.5, baseY = size * 0.78;
+  const angles = [-1.25, -0.78, -0.35, 0, 0.35, 0.78, 1.25];
+  for (const a of angles) {
+    ctx.beginPath();
+    ctx.moveTo(baseX, baseY);
+    const len = size * (0.58 - Math.abs(a) * 0.16);
+    const ex = baseX + Math.sin(a) * len;
+    const ey = baseY - Math.cos(a) * len;
+    ctx.lineTo(ex, ey);
+    ctx.stroke();
+  }
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}
+
+function createMistTexture() {
+  const size = 256;
+  const canvas = document.createElement('canvas');
+  canvas.width = canvas.height = size;
+  const ctx = canvas.getContext('2d');
+  const img = ctx.createImageData(size, size);
+  for (let y = 0; y < size; y++) {
+    for (let x = 0; x < size; x++) {
+      const dx = (x / size - 0.5) * 2;
+      const dy = (y / size - 0.5) * 2;
+      const dist = Math.hypot(dx, dy);
+      const radial = Math.pow(clamp(1 - dist, 0, 1), 1.85);
+      const n = fbm2(x / 48 + 3.1, y / 48 + 7.4, 4);
+      const alpha = clamp(radial * (0.55 + n * 0.65), 0, 1);
+      const o = (y * size + x) * 4;
+      img.data[o] = 240;
+      img.data[o + 1] = 247;
+      img.data[o + 2] = 255;
+      img.data[o + 3] = Math.round(alpha * 255);
+    }
+  }
+  ctx.putImageData(img, 0, 0);
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}
+
+function createBladeTexture() {
+  const w = 512, h = 64;
+  const canvas = document.createElement('canvas');
+  canvas.width = w; canvas.height = h;
+  const ctx = canvas.getContext('2d');
+  const grad = ctx.createLinearGradient(0, 0, 0, h);
+  grad.addColorStop(0.0, '#7c8794');
+  grad.addColorStop(0.45, '#b8c3cf');
+  grad.addColorStop(0.55, '#e8eef5');
+  grad.addColorStop(1.0, '#ffffff');
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, w, h);
+
+  // Hamon wave temper line near edge
+  ctx.beginPath();
+  ctx.moveTo(0, h * 0.62);
+  for (let x = 0; x <= w; x += 4) {
+    const wave = Math.sin(x * 0.12) * 3.5 + Math.sin(x * 0.31) * 1.8;
+    ctx.lineTo(x, h * 0.64 + wave);
+  }
+  ctx.lineTo(w, h);
+  ctx.lineTo(0, h);
+  ctx.closePath();
+  ctx.fillStyle = 'rgba(255, 255, 255, 0.35)';
+  ctx.fill();
+
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}
+
+// ============================================================================
+// 3. RENDERER, COMPOSER, SKY & PROCEDURAL HDR ENVIRONMENT
+// ============================================================================
+const renderer = new THREE.WebGLRenderer({
+  antialias: true,
+  powerPreference: 'high-performance',
+});
+const getDPR = () => Math.min(window.devicePixelRatio || 1, 2);
+renderer.setPixelRatio(getDPR());
+renderer.setSize(window.innerWidth, window.innerHeight);
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.06;
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+document.body.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+const baseFogColor = new THREE.Color(0x16222c);
+const freezeFogColor = new THREE.Color(0x0f1f33);
+scene.fog = new THREE.FogExp2(baseFogColor.getHex(), 0.0155);
+
+const camera = new THREE.PerspectiveCamera(44, window.innerWidth / window.innerHeight, 0.1, 220);
+
+// HalfFloat EffectComposer for crisp ACES + subtle bloom
+const initW = Math.floor(window.innerWidth * getDPR());
+const initH = Math.floor(window.innerHeight * getDPR());
+const composerRT = new THREE.WebGLRenderTarget(initW, initH, {
+  type: THREE.HalfFloatType,
+  minFilter: THREE.LinearFilter,
+  magFilter: THREE.LinearFilter,
+});
+const composer = new EffectComposer(renderer, composerRT);
+composer.setPixelRatio(getDPR());
+composer.setSize(window.innerWidth, window.innerHeight);
+
+const renderPass = new RenderPass(scene, camera);
+const bloomPass = new UnrealBloomPass(
+  new THREE.Vector2(window.innerWidth, window.innerHeight),
+  0.34, // strength
+  0.55, // radius
+  0.90  // threshold
+);
+const outputPass = new OutputPass();
+composer.addPass(renderPass);
+composer.addPass(bloomPass);
+composer.addPass(outputPass);
+
+// Procedural Sky Dome
+const sunDir = new THREE.Vector3(-0.42, 0.44, -0.79).normalize();
+const skyUniforms = {
+  uSunDir: { value: sunDir.clone() },
+  uFreeze: { value: 0.0 },
+  uFlash: { value: 0.0 },
+};
+const skyGeo = new THREE.SphereGeometry(140, 48, 32);
+const skyMat = new THREE.ShaderMaterial({
+  side: THREE.BackSide,
+  depthWrite: false,
+  fog: false,
+  uniforms: skyUniforms,
+  vertexShader: `
+    varying vec3 vWorldDir;
+    void main() {
+      vec4 wp = modelMatrix * vec4(position, 1.0);
+      vWorldDir = normalize(wp.xyz);
+      gl_Position = projectionMatrix * viewMatrix * wp;
+    }
+  `,
+  fragmentShader: `
+    uniform vec3 uSunDir;
+    uniform float uFreeze;
+    uniform float uFlash;
+    varying vec3 vWorldDir;
+    void main() {
+      vec3 dir = normalize(vWorldDir);
+      float h = clamp(dir.y, -0.2, 1.0);
+
+      vec3 zenithNormal = vec3(0.06, 0.14, 0.28);
+      vec3 horizonNormal = vec3(0.46, 0.34, 0.27);
+      vec3 zenithFreeze = vec3(0.03, 0.09, 0.24);
+      vec3 horizonFreeze = vec3(0.16, 0.30, 0.46);
+
+      vec3 zenith = mix(zenithNormal, zenithFreeze, uFreeze);
+      vec3 horizon = mix(horizonNormal, horizonFreeze, uFreeze);
+      vec3 col = mix(horizon, zenith, pow(clamp(h, 0.0, 1.0), 0.55));
+
+      float sunDot = max(dot(dir, normalize(uSunDir)), 0.0);
+      vec3 sunHaloCol = mix(vec3(1.0, 0.62, 0.30), vec3(0.45, 0.78, 1.0), uFreeze * 0.75);
+      col += sunHaloCol * pow(sunDot, 6.0) * 0.48;
+      col += vec3(1.5, 1.15, 0.78) * pow(sunDot, 96.0) * (1.2 + uFlash * 1.4);
+      col += vec3(0.45, 0.80, 1.0) * uFlash * 0.18;
+
+      gl_FragColor = vec4(col, 1.0);
+    }
+  `,
+});
+const skyMesh = new THREE.Mesh(skyGeo, skyMat);
+scene.add(skyMesh);
+
+// Build procedural HDR Environment Map via PMREMGenerator
+{
+  const pmrem = new THREE.PMREMGenerator(renderer);
+  const envScene = new THREE.Scene();
+  const envSky = new THREE.Mesh(new THREE.SphereGeometry(30, 24, 16), skyMat);
+  envScene.add(envSky);
+  // Subtle dark canyon walls in env map for realistic rock & blade contrast
+  const envWallMat = new THREE.MeshBasicMaterial({ color: 0x0b1218, side: THREE.BackSide });
+  const envWall = new THREE.Mesh(new THREE.CylinderGeometry(18, 18, 16, 24, 1, true), envWallMat);
+  envWall.position.y = 4;
+  envScene.add(envWall);
+  const envSun = new THREE.Mesh(
+    new THREE.SphereGeometry(2.2, 16, 12),
+    new THREE.MeshBasicMaterial({ color: new THREE.Color(3.5, 2.5, 1.6) })
+  );
+  envSun.position.copy(sunDir).multiplyScalar(22);
+  envScene.add(envSun);
+
+  const envRT = pmrem.fromScene(envScene, 0.03);
+  scene.environment = envRT.texture;
+  scene.environmentIntensity = 0.85;
+  envSky.geometry.dispose();
+  envWall.geometry.dispose();
+  envWallMat.dispose();
+  envSun.geometry.dispose();
+  envSun.material.dispose();
+  pmrem.dispose();
+}
+
+// ============================================================================
+// 4. LIGHTING
+// ============================================================================
+const hemiLight = new THREE.HemisphereLight(0x88b4d8, 0x1d261c, 0.65);
+scene.add(hemiLight);
+
+const sunLight = new THREE.DirectionalLight(0xffb978, 3.0);
+sunLight.position.set(-14, 18, -22);
+sunLight.castShadow = true;
+sunLight.shadow.mapSize.set(2048, 2048);
+sunLight.shadow.camera.near = 2;
+sunLight.shadow.camera.far = 65;
+sunLight.shadow.camera.left = -18;
+sunLight.shadow.camera.right = 18;
+sunLight.shadow.camera.top = 24;
+sunLight.shadow.camera.bottom = -10;
+sunLight.shadow.bias = -0.0005;
+scene.add(sunLight);
+
+// Soft warm fill light from front-water bounce so the Master's face & robes read with cinema clarity
+const masterFillLight = new THREE.DirectionalLight(0xaad0f0, 0.75);
+masterFillLight.position.set(5, 3.5, 8);
+scene.add(masterFillLight);
+
+// Cool mist rim light behind the waterfall
+const mistRimLight = new THREE.PointLight(0x6bb8ff, 1.4, 28, 1.5);
+mistRimLight.position.set(0, 4.5, -10.5);
+scene.add(mistRimLight);
+
+// Dynamic sword flash light
+const slashLight = new THREE.PointLight(0x8ce8ff, 0.0, 22, 1.4);
+slashLight.position.set(0, 2.0, 0.5);
+scene.add(slashLight);
+
+// ============================================================================
+// 5. SHARED TEXTURES & MATERIALS
+// ============================================================================
+const rockTex = createRockTextures();
+const barkTex = createBarkTextures();
+const mistTex = createMistTexture();
+const mapleLeafTex = createMapleLeafTexture();
+const bladeTex = createBladeTexture();
+const kimonoTex = createFabricTextures(24, 34, 48, 72);
+const hakamaTex = createFabricTextures(17, 20, 26, 56);
+const obiTex = createFabricTextures(74, 58, 36, 96);
+
+const wetRockMat = new THREE.MeshStandardMaterial({
+  map: rockTex.map,
+  normalMap: rockTex.normalMap,
+  normalScale: new THREE.Vector2(1.4, 1.4),
+  roughnessMap: rockTex.roughnessMap,
+  roughness: 0.9,
+  metalness: 0.05,
+  vertexColors: true,
+});
+
+// ============================================================================
+// 6. CANYON CLIFFS, MEDITATION ROCK & UNDERWATER BED
+// ============================================================================
+const underwaterGroup = new THREE.Group();
+scene.add(underwaterGroup);
+
+// Riverbed below y = 0
+{
+  const bedGeo = new THREE.PlaneGeometry(48, 48, 72, 72);
+  bedGeo.rotateX(-Math.PI / 2);
+  const pos = bedGeo.attributes.position;
+  for (let i = 0; i < pos.count; i++) {
+    const x = pos.getX(i), z = pos.getZ(i);
+    const r = Math.hypot(x * 0.85, z + 2);
+    const depth = -0.35 - smoothstep(14, 3, r) * 1.5 + (fbm2(x * 0.3, z * 0.3, 3) - 0.5) * 0.4;
+    pos.setY(i, depth);
+  }
+  bedGeo.computeVertexNormals();
+  const bedMat = new THREE.MeshStandardMaterial({
+    map: rockTex.map,
+    normalMap: rockTex.normalMap,
+    color: 0x263230,
+    roughness: 0.85,
+  });
+  const bedMesh = new THREE.Mesh(bedGeo, bedMat);
+  bedMesh.receiveShadow = true;
+  underwaterGroup.add(bedMesh);
+}
+
+// Horseshoe Canyon Cliffs
+{
+  const cliffGeo = new THREE.CylinderGeometry(17.5, 19.5, 30, 128, 64, true, Math.PI * 0.25, Math.PI * 1.5);
+  const pos = cliffGeo.attributes.position;
+  const colors = new Float32Array(pos.count * 3);
+  const tmpColor = new THREE.Color();
+
+  for (let i = 0; i < pos.count; i++) {
+    let x = pos.getX(i);
+    let y = pos.getY(i) + 12.5; // base near y = -2.5, top y = 27.5
+    let z = pos.getZ(i) - 2.0;  // shift back so center of pool is around z = 0
+
+    const angle = Math.atan2(x, z);
+    const n1 = fbm2(angle * 4.5 + 1.2, y * 0.16, 5);
+    const strata = Math.sin(y * 0.9 + n1 * 3.0) * 0.45;
+    const radial = Math.hypot(x, z + 2.0);
+    // Flatten & recess the waterfall chute at back (-Z, x near 0)
+    const backFactor = smoothstep(5.5, 0.0, Math.abs(x)) * (z < -8 ? 1 : 0);
+    const offset = (n1 - 0.5) * 4.2 + strata - backFactor * 1.6;
+    const scale = (radial + offset) / Math.max(radial, 0.001);
+    x *= scale;
+    z = (z + 2.0) * scale - 2.0;
+
+    // Waterfall lip overhang near y = 21..25 at back
+    if (backFactor > 0.1 && y > 22) {
+      z += backFactor * smoothstep(22, 26, y) * 1.2;
+    }
+
+    pos.setXYZ(i, x, y, z);
+
+    // Wet darkness near y < 2.2, mossy green ledges higher up
+    const wet = smoothstep(2.8, 0.0, y);
+    const mossNoise = smoothstep(0.55, 0.78, fbm2(x * 0.35 + 8, y * 0.35 + 3, 3));
+    const vCol = lerp(0.85, 0.38, wet);
+    tmpColor.setRGB(
+      lerp(vCol, 0.28, mossNoise * (1 - wet)),
+      lerp(vCol, 0.44, mossNoise * (1 - wet)),
+      lerp(vCol * 1.05, 0.22, mossNoise * (1 - wet))
+    );
+    colors[i * 3] = tmpColor.r;
+    colors[i * 3 + 1] = tmpColor.g;
+    colors[i * 3 + 2] = tmpColor.b;
+  }
+  cliffGeo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+  cliffGeo.computeVertexNormals();
+  const cliffMesh = new THREE.Mesh(cliffGeo, wetRockMat);
+  cliffMesh.castShadow = true;
+  cliffMesh.receiveShadow = true;
+  scene.add(cliffMesh);
+}
+
+// Helper to build sculpted mossy boulders
+function buildBoulder(rx, ry, rz, seed, flatTop = false) {
+  const geo = new THREE.IcosahedronGeometry(1, 4);
+  const pos = geo.attributes.position;
+  const colors = new Float32Array(pos.count * 3);
+  for (let i = 0; i < pos.count; i++) {
+    let x = pos.getX(i), y = pos.getY(i), z = pos.getZ(i);
+    const n = fbm2(x * 1.8 + seed, z * 1.8 + y * 1.3 + seed * 0.7, 4);
+    const disp = 0.82 + n * 0.36;
+    x *= rx * disp;
+    z *= rz * disp;
+    y *= ry * disp;
+    if (flatTop && y > ry * 0.38) {
+      y = lerp(y, ry * 0.42, smoothstep(ry * 0.38, ry * 1.0, y) * 0.88);
+    }
+    pos.setXYZ(i, x, y, z);
+
+    const topMoss = smoothstep(0.25, 0.75, y / ry) * smoothstep(0.45, 0.7, n);
+    const wet = smoothstep(0.25, -0.1, y);
+    const base = lerp(0.82, 0.36, wet);
+    colors[i * 3] = lerp(base, 0.25, topMoss * 0.6);
+    colors[i * 3 + 1] = lerp(base, 0.40, topMoss * 0.7);
+    colors[i * 3 + 2] = lerp(base * 1.04, 0.20, topMoss * 0.6);
+  }
+  geo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+  geo.computeVertexNormals();
+  const mesh = new THREE.Mesh(geo, wetRockMat);
+  mesh.castShadow = true;
+  mesh.receiveShadow = true;
+  return mesh;
+}
+
+// Master's Flat Meditation Rock at (0, 0, 1.8), flat surface at y = 0.36
+const masterRock = buildBoulder(1.65, 0.85, 1.45, 12.4, true);
+masterRock.position.set(0, 0.0, 1.8);
+scene.add(masterRock);
+const MASTER_ROCK_TOP_Y = 0.36;
+
+// Flanking shore & waterfall-base boulders
+const boulderSpecs = [
+  [-5.2, -0.1, -9.5, 2.8, 1.5, 2.4, 1.1],
+  [ 5.4, -0.1, -9.2, 3.0, 1.7, 2.6, 4.2],
+  [-8.5,  0.4, -4.5, 3.2, 2.2, 3.0, 7.5],
+  [ 8.2,  0.2, -3.5, 2.9, 1.9, 2.8, 9.8],
+  [ 3.1, -0.15, 3.8, 1.1, 0.55, 0.9, 15.2], // Dragonfly rock!
+  [-3.8, -0.1,  4.4, 1.5, 0.7,  1.3, 19.3],
+  [ 5.8,  0.2,  5.6, 2.2, 1.2,  2.0, 22.1],
+  [-6.2,  0.3,  6.2, 2.5, 1.4,  2.1, 27.4],
+  [-1.9, -0.45, 2.8, 0.65, 0.35, 0.55, 31.1], // Submerged stone
+  [ 1.7, -0.42, 0.6, 0.55, 0.32, 0.50, 35.8], // Submerged stone
+];
+for (const [bx, by, bz, sx, sy, sz, seed] of boulderSpecs) {
+  const b = buildBoulder(sx, sy, sz, seed, false);
+  b.position.set(bx, by, bz);
+  b.rotation.y = seed;
+  if (by < -0.3) underwaterGroup.add(b);
+  else scene.add(b);
+}
+
+// ============================================================================
+// 7. WATERFALL SYSTEM (ANALYTICAL PHASE, FREEZE & SWORD PARTING)
+// ============================================================================
+const waterfallUniforms = {
+  uWaterPhase: { value: 0.0 },
+  uParting: { value: 0.0 },
+  uFreeze: { value: 0.0 },
+  uSunDir: { value: sunDir.clone() },
+  uFogColor: { value: baseFogColor.clone() },
+  uFogDensity: { value: 0.0155 },
+  uSlashGlow: { value: 0.0 },
+};
+
+function createWaterfallCurtain(width, height, segX, segY, curveBend = 1.6) {
+  const geo = new THREE.PlaneGeometry(width, height, segX, segY);
+  const pos = geo.attributes.position;
+  for (let i = 0; i < pos.count; i++) {
+    const x = pos.getX(i);
+    const y = pos.getY(i); // -height/2 to +height/2
+    const ny = (y + height * 0.5) / height; // 0 bottom -> 1 top
+    // Natural parabolic spill curve from top lip down to plunge pool
+    const spillZ = (1.0 - Math.pow(ny, 2.2)) * curveBend;
+    const archZ = -Math.pow(x / (width * 0.5), 2.0) * 0.65;
+    pos.setZ(i, spillZ + archZ);
+  }
+  geo.computeVertexNormals();
+  return geo;
+}
+
+const waterfallMat = new THREE.ShaderMaterial({
+  transparent: true,
+  depthWrite: false,
+  side: THREE.DoubleSide,
+  uniforms: waterfallUniforms,
+  vertexShader: `
+    uniform float uWaterPhase;
+    uniform float uParting;
+    varying vec2 vUv;
+    varying vec3 vWorldPos;
+    varying vec3 vNormalW;
+    varying float vPartMask;
+
+    void main() {
+      vUv = uv;
+      vec3 p = position;
+
+      // Subtle organic ribbon ripple
+      float flowWave = sin(uv.y * 18.0 + uWaterPhase * 12.566 + uv.x * 9.0) * 0.10;
+      p.z += flowWave * (1.0 - uv.y * 0.6);
+
+      // Sword slash parting! Splits horizontally/diagonally around center x=0, y near lower-mid
+      float centerDist = abs(uv.x - 0.5);
+      float heightFocus = smoothstep(0.0, 0.15, uv.y) * smoothstep(0.96, 0.25, uv.y);
+      float push = uParting * heightFocus * smoothstep(0.45, 0.0, centerDist) * 3.8;
+      float side = sign(uv.x - 0.5);
+      if (abs(uv.x - 0.5) < 0.001) side = 1.0;
+      p.x += side * push;
+      p.z -= push * 0.35;
+
+      vPartMask = uParting * heightFocus * smoothstep(0.24, 0.0, centerDist);
+
+      vec4 wp = modelMatrix * vec4(p, 1.0);
+      vWorldPos = wp.xyz;
+      vNormalW = normalize(mat3(modelMatrix) * normal);
+      gl_Position = projectionMatrix * viewMatrix * wp;
+    }
+  `,
+  fragmentShader: `
+    uniform float uWaterPhase;
+    uniform float uParting;
+    uniform float uFreeze;
+    uniform vec3 uSunDir;
+    uniform vec3 uFogColor;
+    uniform float uFogDensity;
+    uniform float uSlashGlow;
+
+    varying vec2 vUv;
+    varying vec3 vWorldPos;
+    varying vec3 vNormalW;
+    varying float vPartMask;
+
+    float hash(vec2 p) {
+      return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453);
+    }
+    float vnoise(vec2 p) {
+      vec2 i = floor(p);
+      vec2 f = fract(p);
+      vec2 u = f * f * (3.0 - 2.0 * f);
+      return mix(
+        mix(hash(i), hash(i + vec2(1.0, 0.0)), u.x),
+        mix(hash(i + vec2(0.0, 1.0)), hash(i + vec2(1.0, 1.0)), u.x),
+        u.y
+      );
+    }
+    float fbm(vec2 p) {
+      float v = 0.0, a = 0.5;
+      for (int i = 0; i < 4; i++) {
+        v += a * vnoise(p);
+        p *= 2.05;
+        a *= 0.5;
+      }
+      return v;
+    }
+
+    void main() {
+      // Seamless vertical wrapping: uWaterPhase changes by integer cycles (20.0) over 50s
+      // Multiply by integer frequencies so fract/trig wrap cleanly!
+      float p1 = vUv.y * 4.0 + uWaterPhase * 1.0;
+      float p2 = vUv.y * 9.0 + uWaterPhase * 2.0;
+
+      // Wrap noise coordinates along Y seamlessly using periodic blend or sin-warped bands
+      float s1 = vnoise(vec2(vUv.x * 16.0, mod(p1, 20.0)));
+      float s2 = vnoise(vec2(vUv.x * 34.0 + 4.2, mod(p2, 20.0)));
+      float s3 = vnoise(vec2(vUv.x * 64.0 + 9.7, mod(vUv.y * 14.0 + uWaterPhase * 3.0, 20.0)));
+
+      float streaks = s1 * 0.45 + s2 * 0.35 + s3 * 0.20;
+      float foam = smoothstep(0.32, 0.78, streaks);
+
+      // Edges fade smoothly sideways & at very top/bottom
+      float edgeX = smoothstep(0.0, 0.14, vUv.x) * smoothstep(1.0, 0.86, vUv.x);
+      float edgeY = smoothstep(0.0, 0.04, vUv.y) * smoothstep(1.0, 0.94, vUv.y);
+
+      // Parting gap cut
+      float gapCut = 1.0 - smoothstep(0.18, 0.65, vPartMask);
+
+      // Lighting
+      vec3 viewDir = normalize(cameraPosition - vWorldPos);
+      float sunWrap = max(dot(vNormalW, uSunDir) * 0.5 + 0.5, 0.0);
+      float rim = pow(1.0 - abs(dot(viewDir, vNormalW)), 2.2);
+
+      vec3 waterDeep = mix(vec3(0.14, 0.24, 0.32), vec3(0.16, 0.34, 0.52), uFreeze);
+      vec3 waterFoam = mix(vec3(0.92, 0.95, 0.98), vec3(0.80, 0.95, 1.08), uFreeze);
+      vec3 sunTint = mix(vec3(1.18, 0.96, 0.78), vec3(0.65, 0.90, 1.20), uFreeze);
+
+      vec3 col = mix(waterDeep, waterFoam, foam) * (0.45 + sunWrap * 0.68) * sunTint;
+      // Crystalline frozen sparkle
+      float sparkle = smoothstep(0.76, 0.94, s3) * uFreeze * 0.65;
+      col += vec3(0.85, 0.97, 1.15) * (rim * 0.25 + sparkle);
+
+      // Glowing prism edge where the blade parted the waterfall!
+      float cutEdge = smoothstep(0.05, 0.25, vPartMask) * (1.0 - smoothstep(0.25, 0.65, vPartMask));
+      col += vec3(0.55, 0.92, 1.25) * cutEdge * (1.2 + uSlashGlow * 1.5);
+
+      float alpha = clamp((0.36 + foam * 0.58) * edgeX * edgeY * gapCut, 0.0, 0.96);
+
+      // Exponential squared fog matching scene.fog
+      float dist = length(cameraPosition - vWorldPos);
+      float fogFactor = 1.0 - exp(-uFogDensity * uFogDensity * dist * dist);
+      col = mix(col, uFogColor, clamp(fogFactor, 0.0, 1.0));
+
+      gl_FragColor = vec4(col, alpha);
+    }
+  `,
+});
+
+const mainWaterfall = new THREE.Mesh(
+  createWaterfallCurtain(7.2, 23.0, 80, 80, 1.8),
+  waterfallMat
+);
+mainWaterfall.position.set(0, 11.2, -13.0);
+scene.add(mainWaterfall);
+
+// Flanking smaller cliff cascades
+const leftCascade = new THREE.Mesh(
+  createWaterfallCurtain(2.0, 17.5, 24, 40, 1.1),
+  waterfallMat
+);
+leftCascade.position.set(-5.8, 8.5, -11.5);
+leftCascade.rotation.y = 0.28;
+scene.add(leftCascade);
+
+const rightCascade = new THREE.Mesh(
+  createWaterfallCurtain(1.8, 16.0, 24, 40, 1.0),
+  waterfallMat
+);
+rightCascade.position.set(5.9, 7.8, -11.2);
+rightCascade.rotation.y = -0.32;
+scene.add(rightCascade);
+
+// Rainbow Prism Mist Arch behind the parted waterfall (reveals on slash!)
+const rainbowUniforms = {
+  uIntensity: { value: 0.0 },
+};
+const rainbowGeo = new THREE.RingGeometry(4.5, 7.2, 64, 4, 0.15, Math.PI - 0.3);
+const rainbowMat = new THREE.ShaderMaterial({
+  transparent: true,
+  depthWrite: false,
+  blending: THREE.AdditiveBlending,
+  side: THREE.DoubleSide,
+  uniforms: rainbowUniforms,
+  vertexShader: `
+    varying vec2 vUv;
+    void main() {
+      vUv = uv;
+      gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+    }
+  `,
+  fragmentShader: `
+    uniform float uIntensity;
+    varying vec2 vUv;
+    void main() {
+      // Radial band across ring
+      float r = length(vUv - vec2(0.5)) * 2.0;
+      // RingGeometry uv.x/y maps linearly around disk; compute radius from vUv properly:
+      float distFromCenter = length(vUv - 0.5) * 2.0;
+      float band = smoothstep(0.60, 0.78, distFromCenter) * smoothstep(1.0, 0.80, distFromCenter);
+      float t = clamp((distFromCenter - 0.62) / 0.36, 0.0, 1.0);
+      vec3 spectrum = vec3(
+        smoothstep(0.4, 0.9, t),
+        sin(t * 3.14159) * 0.9,
+        smoothstep(0.65, 0.05, t)
+      );
+      float fade = smoothstep(0.0, 0.2, vUv.y - 0.45);
+      gl_FragColor = vec4(spectrum * band * uIntensity * 0.48 * fade, band * uIntensity);
+    }
+  `,
+});
+const rainbowMesh = new THREE.Mesh(rainbowGeo, rainbowMat);
+rainbowMesh.position.set(0, 1.8, -13.6);
+scene.add(rainbowMesh);
+
+// Waterfall Base Mist Billows (InstancedMesh or Points)
+const mistCount = 65;
+const mistGeo = new THREE.PlaneGeometry(4.2, 4.2);
+const mistMat = new THREE.MeshBasicMaterial({
+  map: mistTex,
+  transparent: true,
+  depthWrite: false,
+  opacity: 0.26,
+  color: 0xdbeeff,
+});
+const mistInstanced = new THREE.InstancedMesh(mistGeo, mistMat, mistCount);
+mistInstanced.frustumCulled = false;
+scene.add(mistInstanced);
+
+const mistData = [];
+const rngMist = seededRandom(101);
+for (let i = 0; i < mistCount; i++) {
+  mistData.push({
+    x: (rngMist() - 0.5) * 11.5,
+    y: 0.5 + rngMist() * 3.2,
+    z: -11.5 + (rngMist() - 0.5) * 4.5,
+    scale: 0.65 + rngMist() * 1.15,
+    speed: 0.3 + rngMist() * 0.7,
+    phase: rngMist() * Math.PI * 2,
+  });
+}
+
+// ============================================================================
+// 8. GLASSY PLUNGE POOL WITH REAL-TIME PLANAR REFLECTION & RIPPLES
+// ============================================================================
+const reflectTarget = new THREE.WebGLRenderTarget(1024, 1024, {
+  type: THREE.HalfFloatType,
+  minFilter: THREE.LinearFilter,
+  magFilter: THREE.LinearFilter,
+});
+const reflectCam = new THREE.PerspectiveCamera(44, 1, 0.1, 220);
+
+const waterUniforms = {
+  uReflectMap: { value: reflectTarget.texture },
+  uReflectMatrix: { value: new THREE.Matrix4() },
+  uWaterPhase: { value: 0.0 },
+  uTime: { value: 0.0 },
+  uLeafRippleAge: { value: -1.0 },
+  uLeafPos: { value: new THREE.Vector2(0.85, 2.8) },
+  uSlashRippleAge: { value: -1.0 },
+  uFreeze: { value: 0.0 },
+  uSunDir: { value: sunDir.clone() },
+  uFogColor: { value: baseFogColor.clone() },
+  uFogDensity: { value: 0.0155 },
+};
+
+const waterGeo = new THREE.PlaneGeometry(40, 40, 128, 128);
+waterGeo.rotateX(-Math.PI / 2);
+
+const waterMat = new THREE.ShaderMaterial({
+  transparent: true,
+  depthWrite: false,
+  uniforms: waterUniforms,
+  vertexShader: `
+    uniform float uWaterPhase;
+    uniform float uLeafRippleAge;
+    uniform vec2 uLeafPos;
+    uniform float uSlashRippleAge;
+    uniform mat4 uReflectMatrix;
+
+    varying vec3 vWorldPos;
+    varying vec4 vReflectCoord;
+
+    void main() {
+      vec3 p = position;
+      vec4 wp = modelMatrix * vec4(p, 1.0);
+
+      // Physical displacement for expanding leaf & slash ripples
+      float dLeaf = length(wp.xz - uLeafPos);
+      if (uLeafRippleAge >= 0.0 && uLeafRippleAge < 16.0) {
+        float radius = uLeafRippleAge * 1.35;
+        float ring = exp(-pow((dLeaf - radius) * 2.2, 2.0));
+        float wave = sin((dLeaf - radius) * 14.0) * ring * exp(-uLeafRippleAge * 0.18) * 0.025;
+        wp.y += wave;
+      }
+
+      if (uSlashRippleAge >= 0.0 && uSlashRippleAge < 10.0) {
+        float dCenter = length(wp.xz - vec2(0.0, 0.5));
+        float sRadius = uSlashRippleAge * 6.5;
+        float sRing = exp(-pow((dCenter - sRadius) * 0.6, 2.0));
+        wp.y += sin((dCenter - sRadius) * 4.5) * sRing * exp(-uSlashRippleAge * 0.25) * 0.09;
+      }
+
+      vWorldPos = wp.xyz;
+      vReflectCoord = uReflectMatrix * wp;
+      gl_Position = projectionMatrix * viewMatrix * wp;
+    }
+  `,
+  fragmentShader: `
+    uniform sampler2D uReflectMap;
+    uniform float uWaterPhase;
+    uniform float uTime;
+    uniform float uLeafRippleAge;
+    uniform vec2 uLeafPos;
+    uniform float uSlashRippleAge;
+    uniform float uFreeze;
+    uniform vec3 uSunDir;
+    uniform vec3 uFogColor;
+    uniform float uFogDensity;
+
+    varying vec3 vWorldPos;
+    varying vec4 vReflectCoord;
+
+    float hash(vec2 p) {
+      return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453);
+    }
+    float vnoise(vec2 p) {
+      vec2 i = floor(p);
+      vec2 f = fract(p);
+      vec2 u = f * f * (3.0 - 2.0 * f);
+      return mix(
+        mix(hash(i), hash(i + vec2(1.0, 0.0)), u.x),
+        mix(hash(i + vec2(0.0, 1.0)), hash(i + vec2(1.0, 1.0)), u.x),
+        u.y
+      );
+    }
+
+    void main() {
+      vec2 p = vWorldPos.xz;
+      // Turbulent waves near waterfall splash zone (z < -6.5) -> calm obsidian mirror in foreground!
+      float splashZone = smoothstep(-2.0, -10.5, p.y);
+      float calmFactor = 1.0 - splashZone;
+
+      // Ambient micro-ripples driven by water phase so they pause too!
+      float tFlow = uWaterPhase * 1.4;
+      float n1 = vnoise(p * 1.8 + vec2(0.0, tFlow));
+      float n2 = vnoise(p * 4.2 + vec2(tFlow * 0.5, -tFlow * 0.8));
+      float ambientAmp = mix(0.012, 0.16, splashZone) * (1.0 - uFreeze * 0.65);
+
+      float nx = (n1 - 0.5) * ambientAmp + (n2 - 0.5) * ambientAmp * 0.7;
+      float nz = (n2 - 0.5) * ambientAmp - (n1 - 0.5) * ambientAmp * 0.7;
+
+      // Concentric luminous ripple from single maple leaf touch!
+      float leafGlow = 0.0;
+      if (uLeafRippleAge >= 0.0 && uLeafRippleAge < 16.0) {
+        vec2 delta = p - uLeafPos;
+        float dist = length(delta) + 0.0001;
+        vec2 dir = delta / dist;
+        float radius = uLeafRippleAge * 1.35;
+        float env = exp(-pow((dist - radius) * 1.65, 2.0)) * exp(-uLeafRippleAge * 0.14);
+        float env2 = exp(-pow((dist - max(0.0, radius - 0.65)) * 2.0, 2.0)) * exp(-uLeafRippleAge * 0.16);
+        float slope = cos((dist - radius) * 16.0) * env * 0.16 + cos((dist - radius + 0.65) * 16.0) * env2 * 0.09;
+        nx += dir.x * slope;
+        nz += dir.y * slope;
+        leafGlow = (env + env2 * 0.6) * smoothstep(6.0, 0.0, uLeafRippleAge) * 0.85;
+      }
+
+      // Massive sword shockwave ripple
+      float slashGlow = 0.0;
+      if (uSlashRippleAge >= 0.0 && uSlashRippleAge < 10.0) {
+        vec2 delta = p - vec2(0.0, 0.5);
+        float dist = length(delta) + 0.0001;
+        vec2 dir = delta / dist;
+        float radius = uSlashRippleAge * 6.5;
+        float env = exp(-pow((dist - radius) * 0.55, 2.0)) * exp(-uSlashRippleAge * 0.25);
+        float slope = cos((dist - radius) * 5.0) * env * 0.28;
+        nx += dir.x * slope;
+        nz += dir.y * slope;
+        slashGlow = env * 1.25;
+      }
+
+      vec3 N = normalize(vec3(nx, 1.0, nz));
+      vec3 V = normalize(cameraPosition - vWorldPos);
+
+      // Planar reflection UV with normal distortion
+      vec2 reflUV = (vReflectCoord.xy / max(vReflectCoord.w, 0.0001)) * 0.5 + 0.5;
+      reflUV += N.xz * 0.22;
+      reflUV = clamp(reflUV, vec2(0.002), vec2(0.998));
+      vec3 reflCol = texture2D(uReflectMap, reflUV).rgb;
+
+      // Fresnel
+      float NdotV = clamp(dot(N, V), 0.0, 1.0);
+      float fresnel = 0.04 + 0.96 * pow(1.0 - NdotV, 4.2);
+
+      // Deep emerald-obsidian water absorption color
+      vec3 deepWater = mix(vec3(0.025, 0.065, 0.062), vec3(0.02, 0.055, 0.09), uFreeze);
+
+      // Specular sun glint
+      vec3 H = normalize(normalize(uSunDir) + V);
+      float spec = pow(max(dot(N, H), 0.0), 140.0) * 1.6;
+      vec3 specCol = mix(vec3(1.2, 0.88, 0.55), vec3(0.65, 0.92, 1.3), uFreeze);
+
+      // Waterfall churned whitewater foam
+      float foamNoise = vnoise(p * 2.2 + vec2(0.0, tFlow * 1.5)) * vnoise(p * 4.8 - vec2(tFlow * 0.6, 0.0));
+      float splashFoam = splashZone * smoothstep(0.14, 0.48, foamNoise);
+
+      vec3 col = mix(deepWater, reflCol * 0.92, clamp(fresnel * 1.15 + 0.22, 0.0, 1.0));
+      col += spec * specCol;
+      col += vec3(0.65, 0.95, 1.15) * leafGlow;
+      col += vec3(0.55, 0.92, 1.35) * slashGlow;
+      col = mix(col, vec3(0.84, 0.90, 0.94), splashFoam * 0.82);
+
+      // Transparent enough near steep downward foreground angles to reveal 3D Koi!
+      float alpha = clamp(mix(0.56, 0.98, fresnel) + splashFoam * 0.4 + leafGlow * 0.3, 0.54, 0.99);
+
+      float dist = length(cameraPosition - vWorldPos);
+      float fogFactor = 1.0 - exp(-uFogDensity * uFogDensity * dist * dist);
+      col = mix(col, uFogColor, clamp(fogFactor, 0.0, 1.0));
+
+      gl_FragColor = vec4(col, alpha);
+    }
+  `,
+});
+const waterMesh = new THREE.Mesh(waterGeo, waterMat);
+waterMesh.position.y = 0;
+scene.add(waterMesh);
+
+// ============================================================================
+// 9. JAPANESE MAPLE TREES, HERO LEAF & DRIFTING CANYON LEAVES
+// ============================================================================
+// Custom 7-lobed Japanese Maple Leaf Geometry
+function createMapleLeafGeometry(scale = 1.0) {
+  const shape = new THREE.Shape();
+  shape.moveTo(0, -0.35 * scale);
+  const pts = [
+    [ 0.06, -0.05], [ 0.38, -0.18], [ 0.22,  0.04],
+    [ 0.56,  0.14], [ 0.22,  0.24], [ 0.42,  0.54],
+    [ 0.12,  0.40], [ 0.00,  0.76], [-0.12,  0.40],
+    [-0.42,  0.54], [-0.22,  0.24], [-0.56,  0.14],
+    [-0.22,  0.04], [-0.38, -0.18], [-0.06, -0.05],
+  ];
+  for (const [px, py] of pts) shape.lineTo(px * scale, py * scale);
+  shape.closePath();
+
+  const geo = new THREE.ShapeGeometry(shape, 1);
+  // Subtle natural 3D cup & vein bend
+  const pos = geo.attributes.position;
+  const uv = geo.attributes.uv;
+  for (let i = 0; i < pos.count; i++) {
+    const x = pos.getX(i), y = pos.getY(i);
+    const z = (x * x * 0.35 - Math.abs(x) * 0.08 + y * y * 0.12) / Math.max(scale, 0.01);
+    pos.setZ(i, z * scale * 0.4);
+    uv.setXY(i, (x / (scale * 1.2)) + 0.5, (y / (scale * 1.2)) + 0.35);
+  }
+  geo.computeVertexNormals();
+  return geo;
+}
+
+const barkMat = new THREE.MeshStandardMaterial({
+  map: barkTex.map,
+  normalMap: barkTex.normalMap,
+  roughness: 0.9,
+});
+
+const treeLeafPositions = [];
+const rngTree = seededRandom(777);
+
+function buildMapleTree(rootPos, scale, leanX, leanZ) {
+  const group = new THREE.Group();
+  group.position.copy(rootPos);
+
+  function addBranch(start, dir, length, rBottom, rTop, depth) {
+    const end = start.clone().addScaledVector(dir, length);
+    const mid = start.clone().lerp(end, 0.5);
+    const cyl = new THREE.CylinderGeometry(rTop, rBottom, length, 8);
+    const mesh = new THREE.Mesh(cyl, barkMat);
+    mesh.position.copy(mid);
+    mesh.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), dir.clone().normalize());
+    mesh.castShadow = true;
+    mesh.receiveShadow = true;
+    group.add(mesh);
+
+    if (depth <= 1) {
+      // Cluster leaf positions around twig tips
+      const worldEnd = end.clone().add(rootPos);
+      for (let k = 0; k < 22; k++) {
+        treeLeafPositions.push({
+          pos: new THREE.Vector3(
+            worldEnd.x + (rngTree() - 0.5) * 2.1 * scale,
+            worldEnd.y + (rngTree() - 0.5) * 1.2 * scale,
+            worldEnd.z + (rngTree() - 0.5) * 2.1 * scale
+          ),
+          rot: new THREE.Euler(rngTree() * 3, rngTree() * 6, rngTree() * 3),
+          scale: (0.28 + rngTree() * 0.25) * scale,
+          tint: rngTree(),
+        });
+      }
+      return;
+    }
+
+    const subCount = depth === 3 ? 3 : 2;
+    for (let i = 0; i < subCount; i++) {
+      const yaw = (i / subCount) * Math.PI * 2 + rngTree() * 1.2;
+      const spread = 0.45 + rngTree() * 0.35;
+      const nextDir = dir.clone()
+        .add(new THREE.Vector3(Math.cos(yaw) * spread, 0.25 + rngTree() * 0.25, Math.sin(yaw) * spread))
+        .normalize();
+      addBranch(end, nextDir, length * (0.68 + rngTree() * 0.12), rTop, rTop * 0.62, depth - 1);
+    }
+  }
+
+  const trunkDir = new THREE.Vector3(leanX, 1.0, leanZ).normalize();
+  addBranch(new THREE.Vector3(0, 0, 0), trunkDir, 3.6 * scale, 0.26 * scale, 0.14 * scale, 3);
+  scene.add(group);
+}
+
+// Frame the canyon & overhang the pool!
+buildMapleTree(new THREE.Vector3(-8.8, 1.8, -1.2), 1.25, 0.42, 0.15);
+buildMapleTree(new THREE.Vector3( 8.6, 1.6, -2.5), 1.30, -0.45, 0.18);
+buildMapleTree(new THREE.Vector3(-7.4, 2.2,  5.5), 1.10, 0.35, -0.25);
+buildMapleTree(new THREE.Vector3( 7.6, 1.9,  4.8), 1.15, -0.42, -0.18);
+// High cliff-rim trees catching sunlight
+buildMapleTree(new THREE.Vector3(-6.2, 16.5, -13.5), 1.4, 0.3, 0.3);
+buildMapleTree(new THREE.Vector3( 6.8, 17.2, -13.2), 1.4, -0.3, 0.3);
+
+// Hero overhanging maple branch extending above (0.85, 6.2, 2.8)
+{
+  const branchCurve = new THREE.CatmullRomCurve3([
+    new THREE.Vector3(6.8, 5.2, 3.6),
+    new THREE.Vector3(4.2, 6.1, 3.1),
+    new THREE.Vector3(1.9, 6.45, 2.85),
+    new THREE.Vector3(0.7, 6.3, 2.75),
+  ]);
+  const branchGeo = new THREE.TubeGeometry(branchCurve, 20, 0.08, 7, false);
+  const branchMesh = new THREE.Mesh(branchGeo, barkMat);
+  branchMesh.castShadow = true;
+  scene.add(branchMesh);
+
+  for (let k = 0; k < 48; k++) {
+    const tPos = 0.35 + rngTree() * 0.65;
+    const pt = branchCurve.getPoint(tPos);
+    treeLeafPositions.push({
+      pos: pt.add(new THREE.Vector3((rngTree() - 0.5) * 1.4, (rngTree() - 0.4) * 0.8, (rngTree() - 0.5) * 1.4)),
+      rot: new THREE.Euler(rngTree() * 3, rngTree() * 6, rngTree() * 3),
+      scale: 0.25 + rngTree() * 0.18,
+      tint: rngTree(),
+    });
+  }
+}
+
+// Render all canopy leaves cleanly in one InstancedMesh!
+const canopyLeafGeo = createMapleLeafGeometry(0.45);
+const canopyLeafMat = new THREE.MeshStandardMaterial({
+  map: mapleLeafTex,
+  roughness: 0.48,
+  metalness: 0.02,
+  side: THREE.DoubleSide,
+  emissive: new THREE.Color(0x551205),
+  emissiveIntensity: 0.32,
+});
+const canopyInstanced = new THREE.InstancedMesh(canopyLeafGeo, canopyLeafMat, treeLeafPositions.length);
+canopyInstanced.castShadow = true;
+{
+  const dummy = new THREE.Object3D();
+  const cTmp = new THREE.Color();
+  for (let i = 0; i < treeLeafPositions.length; i++) {
+    const d = treeLeafPositions[i];
+    dummy.position.copy(d.pos);
+    dummy.rotation.copy(d.rot);
+    dummy.scale.setScalar(d.scale);
+    dummy.updateMatrix();
+    canopyInstanced.setMatrixAt(i, dummy.matrix);
+    cTmp.setHSL(lerp(0.01, 0.09, d.tint), 0.88, lerp(0.38, 0.56, d.tint));
+    canopyInstanced.setColorAt(i, cTmp);
+  }
+  canopyInstanced.instanceMatrix.needsUpdate = true;
+  if (canopyInstanced.instanceColor) canopyInstanced.instanceColor.needsUpdate = true;
+}
+scene.add(canopyInstanced);
+
+// HERO MAPLE LEAF (Detaches at t=11.0s, kisses water at t=20.00s at (0.85, 0, 2.8))
+const heroLeafGeo = createMapleLeafGeometry(0.16);
+const heroLeafMat = new THREE.MeshStandardMaterial({
+  map: mapleLeafTex,
+  color: 0xff5a2a,
+  emissive: new THREE.Color(0x881c06),
+  emissiveIntensity: 0.45,
+  roughness: 0.38,
+  side: THREE.DoubleSide,
+});
+const heroLeafMesh = new THREE.Mesh(heroLeafGeo, heroLeafMat);
+heroLeafMesh.castShadow = true;
+scene.add(heroLeafMesh);
+
+// 180 Drifting Background Canyon Leaves
+const driftCount = 180;
+const driftLeafGeo = createMapleLeafGeometry(0.14);
+const driftInstanced = new THREE.InstancedMesh(driftLeafGeo, canopyLeafMat, driftCount);
+driftInstanced.frustumCulled = false;
+scene.add(driftInstanced);
+
+const driftData = [];
+const rngDrift = seededRandom(404);
+for (let i = 0; i < driftCount; i++) {
+  driftData.push({
+    baseX: (rngDrift() - 0.5) * 18,
+    baseY: 1.0 + rngDrift() * 14,
+    baseZ: -9.0 + rngDrift() * 17,
+    fallSpeed: 0.35 + rngDrift() * 0.45,
+    swayFreq: 1.2 + rngDrift() * 1.8,
+    phase: rngDrift() * Math.PI * 2,
+    scale: 0.6 + rngDrift() * 0.7,
+  });
+}
+
+// ============================================================================
+// 10. SUSPENDED WATER DROPLETS (1,200 CRYSTALS) & VOLUMETRIC GOD RAYS
+// ============================================================================
+const dropCount = 1200;
+const dropGeo = new THREE.IcosahedronGeometry(0.032, 1);
+const dropMat = new THREE.MeshPhysicalMaterial({
+  color: 0xdff5ff,
+  emissive: new THREE.Color(0x4cb8ff),
+  emissiveIntensity: 0.35,
+  roughness: 0.04,
+  metalness: 0.1,
+  clearcoat: 1.0,
+  transparent: true,
+  opacity: 0.88,
+});
+const dropInstanced = new THREE.InstancedMesh(dropGeo, dropMat, dropCount);
+dropInstanced.frustumCulled = false;
+scene.add(dropInstanced);
+
+const dropData = [];
+const rngDrop = seededRandom(909);
+for (let i = 0; i < dropCount; i++) {
+  const angle = rngDrop() * Math.PI * 2;
+  const rad = 1.2 + Math.pow(rngDrop(), 0.7) * 10.5;
+  dropData.push({
+    x0: Math.cos(angle) * rad,
+    z0: Math.sin(angle) * rad - 0.5,
+    angle,
+    rad,
+    riseH: 0.4 + rngDrop() * 5.8,
+    size: 0.35 + rngDrop() * 1.25,
+    phase: rngDrop() * Math.PI * 2,
+  });
+}
+
+// Volumetric Sunbeams (God Rays)
+const rayGroup = new THREE.Group();
+scene.add(rayGroup);
+const rayMat = new THREE.ShaderMaterial({
+  transparent: true,
+  depthWrite: false,
+  blending: THREE.AdditiveBlending,
+  side: THREE.DoubleSide,
+  uniforms: {
+    uColor: { value: new THREE.Color(0xffc780) },
+    uOpacity: { value: 0.075 },
+  },
+  vertexShader: `
+    varying vec2 vUv;
+    varying vec3 vNormalV;
+    varying vec3 vViewDir;
+    void main() {
+      vUv = uv;
+      vec4 mvPos = modelViewMatrix * vec4(position, 1.0);
+      vNormalV = normalize(normalMatrix * normal);
+      vViewDir = normalize(-mvPos.xyz);
+      gl_Position = projectionMatrix * mvPos;
+    }
+  `,
+  fragmentShader: `
+    uniform vec3 uColor;
+    uniform float uOpacity;
+    varying vec2 vUv;
+    varying vec3 vNormalV;
+    varying vec3 vViewDir;
+    void main() {
+      float edge = pow(abs(dot(vNormalV, vViewDir)), 1.6);
+      float vFade = smoothstep(0.0, 0.35, vUv.y) * smoothstep(1.0, 0.25, vUv.y);
+      gl_FragColor = vec4(uColor * edge * vFade * uOpacity, 1.0);
+    }
+  `,
+});
+
+for (let i = 0; i < 4; i++) {
+  const cone = new THREE.Mesh(new THREE.CylinderGeometry(1.4, 4.8, 28, 24, 1, true), rayMat);
+  cone.position.set(-4.5 + i * 3.2, 11.5, -5.0 + i * 1.6);
+  cone.rotation.set(0.55, 0.0, -0.36);
+  rayGroup.add(cone);
+}
+
+// ============================================================================
+// 11. LIVING CREATURES: GOLDEN KOI & IRIDESCENT DRAGONFLY
+// ============================================================================
+const koiList = [];
+function createKoi(colorHex, accentHex, seedOffset) {
+  const grp = new THREE.Group();
+  const bodyMat = new THREE.MeshPhysicalMaterial({
+    color: colorHex,
+    roughness: 0.2,
+    clearcoat: 0.9,
+  });
+  const finMat = new THREE.MeshPhysicalMaterial({
+    color: accentHex,
+    roughness: 0.3,
+    transparent: true,
+    opacity: 0.85,
+    side: THREE.DoubleSide,
+  });
+
+  // Tapered streamlined body segments
+  const head = new THREE.Mesh(new THREE.SphereGeometry(0.085, 12, 10), bodyMat);
+  head.scale.set(0.85, 0.78, 1.55);
+  grp.add(head);
+
+  const mid = new THREE.Mesh(new THREE.SphereGeometry(0.075, 12, 10), bodyMat);
+  mid.position.z = -0.13;
+  mid.scale.set(0.75, 0.72, 1.8);
+  grp.add(mid);
+
+  const tailPivot = new THREE.Group();
+  tailPivot.position.z = -0.24;
+  const tailGeo = new THREE.PlaneGeometry(0.16, 0.14);
+  tailGeo.rotateY(Math.PI / 2);
+  tailGeo.translate(0, 0, -0.07);
+  const tail = new THREE.Mesh(tailGeo, finMat);
+  tailPivot.add(tail);
+  grp.add(tailPivot);
+
+  // Pectoral fins
+  for (const s of [-1, 1]) {
+    const fin = new THREE.Mesh(new THREE.CircleGeometry(0.055, 8), finMat);
+    fin.rotation.x = Math.PI / 2;
+    fin.position.set(s * 0.07, -0.02, 0.02);
+    grp.add(fin);
+  }
+
+  underwaterGroup.add(grp);
+  koiList.push({ grp, tailPivot, seedOffset });
+}
+createKoi(0xff5a18, 0xfff0d0, 0.0);
+createKoi(0xf5f5f5, 0xe83818, 2.2);
+createKoi(0xffa420, 0xffffff, 4.1);
+
+// Jewel-Iridescent Dragonfly (hovers at foreground stone t=0..10.5s, darts away!)
+const dragonfly = new THREE.Group();
+const dfWings = [];
+{
+  const dfBodyMat = new THREE.MeshPhysicalMaterial({
+    color: 0x16a888,
+    metalness: 0.75,
+    roughness: 0.18,
+    clearcoat: 1.0,
+  });
+  const thorax = new THREE.Mesh(new THREE.SphereGeometry(0.022, 10, 8), dfBodyMat);
+  thorax.scale.set(1, 0.9, 1.4);
+  dragonfly.add(thorax);
+
+  const abdomen = new THREE.Mesh(new THREE.CylinderGeometry(0.006, 0.009, 0.11, 8), dfBodyMat);
+  abdomen.rotation.x = Math.PI / 2;
+  abdomen.position.z = -0.075;
+  dragonfly.add(abdomen);
+
+  const wingMat = new THREE.MeshPhysicalMaterial({
+    color: 0xdff6ff,
+    transparent: true,
+    opacity: 0.45,
+    roughness: 0.1,
+    metalness: 0.2,
+    side: THREE.DoubleSide,
+  });
+  const wingGeo = new THREE.PlaneGeometry(0.11, 0.028);
+  wingGeo.translate(0.055, 0, 0);
+  for (const side of [-1, 1]) {
+    for (const row of [0.008, -0.012]) {
+      const wPivot = new THREE.Group();
+      wPivot.position.set(0, 0.015, row);
+      const w = new THREE.Mesh(wingGeo, wingMat);
+      if (side < 0) w.scale.x = -1;
+      wPivot.add(w);
+      dragonfly.add(wPivot);
+      dfWings.push({ pivot: wPivot, side, phase: row * 40 });
+    }
+  }
+}
+scene.add(dragonfly);
+
+// ============================================================================
+// 12. THE MASTER (達人) & KATANA HIERARCHICAL RIG
+// ============================================================================
+const masterRoot = new THREE.Group();
+masterRoot.position.set(0, MASTER_ROCK_TOP_Y, 1.8);
+// Facing waterfall (-Z), slight 3/4 natural poise
+masterRoot.rotation.y = 0.06;
+scene.add(masterRoot);
+
+const skinMat = new THREE.MeshPhysicalMaterial({
+  color: 0xd4a482,
+  roughness: 0.56,
+  metalness: 0.0,
+  sheen: 0.35,
+  sheenRoughness: 0.7,
+  sheenColor: new THREE.Color(0xffbfa0),
+});
+const hairMat = new THREE.MeshStandardMaterial({
+  color: 0x26282e,
+  roughness: 0.72,
+  metalness: 0.08,
+});
+const kimonoMat = new THREE.MeshPhysicalMaterial({
+  map: kimonoTex.map,
+  normalMap: kimonoTex.normalMap,
+  normalScale: new THREE.Vector2(0.8, 0.8),
+  roughness: 0.82,
+  sheen: 0.55,
+  sheenRoughness: 0.75,
+  sheenColor: new THREE.Color(0x4c6888),
+});
+const hakamaMat = new THREE.MeshPhysicalMaterial({
+  map: hakamaTex.map,
+  normalMap: hakamaTex.normalMap,
+  normalScale: new THREE.Vector2(0.85, 0.85),
+  roughness: 0.86,
+  sheen: 0.4,
+  sheenRoughness: 0.8,
+  sheenColor: new THREE.Color(0x3a4252),
+});
+const collarMat = new THREE.MeshStandardMaterial({ color: 0xe6e4de, roughness: 0.85 });
+const obiMat = new THREE.MeshStandardMaterial({
+  map: obiTex.map,
+  normalMap: obiTex.normalMap,
+  roughness: 0.65,
+});
+
+// Skeleton groups
+const pelvis = new THREE.Group();
+masterRoot.add(pelvis);
+
+const torsoGroup = new THREE.Group();
+pelvis.add(torsoGroup);
+
+// Torso & Layered Kimono
+{
+  const waist = new THREE.Mesh(new THREE.CylinderGeometry(0.165, 0.195, 0.24, 16), kimonoMat);
+  waist.position.y = 0.12;
+  waist.scale.set(1.18, 1, 0.82);
+  waist.castShadow = true;
+  torsoGroup.add(waist);
+
+  const chest = new THREE.Mesh(new THREE.CylinderGeometry(0.205, 0.165, 0.34, 16), kimonoMat);
+  chest.position.y = 0.39;
+  chest.scale.set(1.22, 1, 0.82);
+  chest.castShadow = true;
+  torsoGroup.add(chest);
+
+  // Obi Sash
+  const obi = new THREE.Mesh(new THREE.CylinderGeometry(0.185, 0.192, 0.13, 18), obiMat);
+  obi.position.y = 0.14;
+  obi.scale.set(1.20, 1, 0.85);
+  obi.castShadow = true;
+  torsoGroup.add(obi);
+
+  // White Inner Collar (Han-eri) V-overlap
+  const collarL = new THREE.Mesh(new THREE.BoxGeometry(0.032, 0.22, 0.03), collarMat);
+  collarL.position.set(-0.032, 0.50, 0.13);
+  collarL.rotation.set(-0.22, 0.1, -0.34);
+  torsoGroup.add(collarL);
+
+  const collarR = new THREE.Mesh(new THREE.BoxGeometry(0.032, 0.22, 0.03), collarMat);
+  collarR.position.set(0.032, 0.50, 0.13);
+  collarR.rotation.set(-0.22, -0.1, 0.34);
+  torsoGroup.add(collarR);
+}
+
+// Hakama Pleated Skirt/Trousers wrapping pelvis
+const hakamaSkirt = new THREE.Group();
+pelvis.add(hakamaSkirt);
+{
+  const mainSkirt = new THREE.Mesh(new THREE.CylinderGeometry(0.19, 0.32, 0.44, 20), hakamaMat);
+  mainSkirt.position.y = -0.12;
+  mainSkirt.scale.set(1.22, 1, 0.96);
+  mainSkirt.castShadow = true;
+  hakamaSkirt.add(mainSkirt);
+
+  // Sculpted front/back longitudinal hakama pleats
+  for (let i = -3; i <= 3; i++) {
+    const pleat = new THREE.Mesh(new THREE.BoxGeometry(0.025, 0.44, 0.03), hakamaMat);
+    pleat.position.set(i * 0.055, -0.12, 0.21 - Math.abs(i) * 0.015);
+    pleat.rotation.x = -0.18;
+    hakamaSkirt.add(pleat);
+  }
+}
+
+// Kneeling / Standing Legs (Thighs & Shins)
+function buildLeg(side) {
+  const hip = new THREE.Group();
+  hip.position.set(side * 0.12, -0.02, 0.02);
+  pelvis.add(hip);
+
+  const thigh = new THREE.Mesh(new THREE.CylinderGeometry(0.095, 0.075, 0.40, 12), hakamaMat);
+  thigh.position.y = -0.20;
+  thigh.castShadow = true;
+  hip.add(thigh);
+
+  const knee = new THREE.Group();
+  knee.position.y = -0.39;
+  hip.add(knee);
+
+  const shin = new THREE.Mesh(new THREE.CylinderGeometry(0.072, 0.052, 0.39, 12), hakamaMat);
+  shin.position.y = -0.195;
+  shin.castShadow = true;
+  knee.add(shin);
+
+  const foot = new THREE.Mesh(new THREE.BoxGeometry(0.085, 0.055, 0.19), collarMat);
+  foot.position.set(0, -0.39, 0.05);
+  foot.castShadow = true;
+  knee.add(foot);
+
+  return { hip, knee };
+}
+const legL = buildLeg(-1);
+const legR = buildLeg(1);
+
+// Head & Dignified Sculpted Face with Animated Eyelids
+const headGroup = new THREE.Group();
+headGroup.position.set(0, 0.56, 0.01);
+torsoGroup.add(headGroup);
+
+const eyelids = [];
+{
+  const neck = new THREE.Mesh(new THREE.CylinderGeometry(0.055, 0.068, 0.10, 12), skinMat);
+  neck.position.y = 0.04;
+  headGroup.add(neck);
+
+  // Cranium + sculpted jaw
+  const cranium = new THREE.Mesh(new THREE.SphereGeometry(0.105, 20, 16), skinMat);
+  cranium.position.y = 0.16;
+  cranium.scale.set(0.92, 1.08, 0.98);
+  cranium.castShadow = true;
+  headGroup.add(cranium);
+
+  const jaw = new THREE.Mesh(new THREE.CylinderGeometry(0.082, 0.048, 0.095, 14), skinMat);
+  jaw.position.set(0, 0.10, 0.018);
+  jaw.scale.set(0.92, 1, 0.95);
+  headGroup.add(jaw);
+
+  const nose = new THREE.Mesh(new THREE.ConeGeometry(0.015, 0.048, 8), skinMat);
+  nose.position.set(0, 0.145, 0.102);
+  nose.rotation.x = 0.35;
+  headGroup.add(nose);
+
+  const brow = new THREE.Mesh(new THREE.BoxGeometry(0.125, 0.018, 0.03), skinMat);
+  brow.position.set(0, 0.175, 0.088);
+  headGroup.add(brow);
+
+  for (const s of [-1, 1]) {
+    // Ears
+    const ear = new THREE.Mesh(new THREE.SphereGeometry(0.022, 8, 8), skinMat);
+    ear.position.set(s * 0.095, 0.15, 0.0);
+    ear.scale.set(0.45, 1.1, 0.75);
+    headGroup.add(ear);
+
+    // Silver-dark eyebrows
+    const eb = new THREE.Mesh(new THREE.BoxGeometry(0.038, 0.008, 0.01), hairMat);
+    eb.position.set(s * 0.034, 0.180, 0.096);
+    eb.rotation.z = s * -0.08;
+    headGroup.add(eb);
+
+    // Eyes (sclera + dark iris + catchlight)
+    const sclera = new THREE.Mesh(
+      new THREE.SphereGeometry(0.016, 12, 10),
+      new THREE.MeshStandardMaterial({ color: 0xebe6de, roughness: 0.25 })
+    );
+    sclera.position.set(s * 0.033, 0.161, 0.084);
+    headGroup.add(sclera);
+
+    const iris = new THREE.Mesh(
+      new THREE.SphereGeometry(0.009, 10, 8),
+      new THREE.MeshPhysicalMaterial({ color: 0x160f0a, roughness: 0.05, clearcoat: 1.0 })
+    );
+    iris.position.set(s * 0.033, 0.161, 0.095);
+    headGroup.add(iris);
+
+    // Upper Eyelid Pivot
+    const lidPivot = new THREE.Group();
+    lidPivot.position.set(s * 0.033, 0.163, 0.084);
+    const lid = new THREE.Mesh(
+      new THREE.SphereGeometry(0.0175, 12, 10, 0, Math.PI * 2, 0, Math.PI * 0.56),
+      skinMat
+    );
+    lid.rotation.x = Math.PI * 0.5;
+    lidPivot.add(lid);
+    headGroup.add(lidPivot);
+    eyelids.push(lidPivot);
+  }
+
+  // Hair cap + traditional samurai topknot (Mage)
+  const hairCap = new THREE.Mesh(
+    new THREE.SphereGeometry(0.107, 18, 14, 0, Math.PI * 2, 0, Math.PI * 0.58),
+    hairMat
+  );
+  hairCap.position.set(0, 0.165, -0.006);
+  hairCap.scale.set(0.94, 1.08, 1.0);
+  hairCap.rotation.x = -0.35;
+  headGroup.add(hairCap);
+
+  const topknot = new THREE.Mesh(new THREE.CylinderGeometry(0.022, 0.025, 0.09, 10), hairMat);
+  topknot.position.set(0, 0.265, -0.02);
+  topknot.rotation.x = 0.85;
+  headGroup.add(topknot);
+}
+
+// Arms with wide Kimono Sleeves
+function buildArm(side) {
+  const shoulder = new THREE.Group();
+  shoulder.position.set(side * 0.24, 0.51, 0.0);
+  torsoGroup.add(shoulder);
+
+  const upper = new THREE.Mesh(new THREE.CylinderGeometry(0.068, 0.082, 0.27, 12), kimonoMat);
+  upper.position.y = -0.135;
+  upper.castShadow = true;
+  shoulder.add(upper);
+
+  // Wide hanging kimono sleeve (Tamoto)
+  const sleeve = new THREE.Mesh(new THREE.BoxGeometry(0.09, 0.28, 0.20), kimonoMat);
+  sleeve.position.set(side * 0.01, -0.18, -0.04);
+  sleeve.castShadow = true;
+  shoulder.add(sleeve);
+
+  const elbow = new THREE.Group();
+  elbow.position.y = -0.27;
+  shoulder.add(elbow);
+
+  const forearm = new THREE.Mesh(new THREE.CylinderGeometry(0.056, 0.042, 0.25, 10), kimonoMat);
+  forearm.position.y = -0.125;
+  forearm.castShadow = true;
+  elbow.add(forearm);
+
+  const hand = new THREE.Group();
+  hand.position.y = -0.26;
+  elbow.add(hand);
+
+  const palm = new THREE.Mesh(new THREE.SphereGeometry(0.042, 10, 8), skinMat);
+  palm.scale.set(0.85, 1.15, 0.65);
+  palm.castShadow = true;
+  hand.add(palm);
+
+  return { shoulder, elbow, hand, sleeve };
+}
+const armL = buildArm(-1);
+const armR = buildArm(1);
+
+// ============================================================================
+// 13. KATANA & SCABBARD (SAYA)
+// ============================================================================
+const sayaGroup = new THREE.Group();
+sayaGroup.position.set(-0.20, 0.13, 0.04);
+// Angled across left hip: koiguchi forward-center, kojiri backward-left
+sayaGroup.rotation.set(0.28, 0.18, 0.12);
+pelvis.add(sayaGroup);
+
+const sayaMat = new THREE.MeshPhysicalMaterial({
+  color: 0x0c0e14,
+  roughness: 0.12,
+  metalness: 0.15,
+  clearcoat: 1.0,
+  clearcoatRoughness: 0.06,
+});
+
+// Curved scabbard tube
+{
+  const sayaCurve = new THREE.CatmullRomCurve3([
+    new THREE.Vector3(0, 0, 0.24),   // koiguchi (mouth)
+    new THREE.Vector3(0, -0.01, -0.18),
+    new THREE.Vector3(0, -0.04, -0.62), // kojiri (tip)
+  ]);
+  const sayaGeo = new THREE.TubeGeometry(sayaCurve, 16, 0.019, 10, false);
+  const sayaMesh = new THREE.Mesh(sayaGeo, sayaMat);
+  sayaMesh.scale.set(0.68, 1.18, 1.0);
+  sayaMesh.castShadow = true;
+  sayaGroup.add(sayaMesh);
+}
+
+// Katana Object (mounted cleanly in world or parented dynamically)
+const katanaGroup = new THREE.Group();
+scene.add(katanaGroup);
+
+{
+  // Tsuka (handle) along -Z to 0 (tsuba at z=0, blade extending toward +Z)
+  const tsukaMat = new THREE.MeshStandardMaterial({
+    map: obiTex.map,
+    color: 0x1b202b,
+    roughness: 0.8,
+  });
+  const tsuka = new THREE.Mesh(new THREE.CylinderGeometry(0.014, 0.015, 0.26, 10), tsukaMat);
+  tsuka.rotation.x = Math.PI / 2;
+  tsuka.position.z = -0.13;
+  tsuka.scale.set(0.75, 1.0, 1.15);
+  katanaGroup.add(tsuka);
+
+  // Brass Tsuba (guard)
+  const brassMat = new THREE.MeshStandardMaterial({ color: 0xb08a3e, metalness: 0.85, roughness: 0.28 });
+  const tsuba = new THREE.Mesh(new THREE.CylinderGeometry(0.042, 0.042, 0.006, 20), brassMat);
+  tsuba.rotation.x = Math.PI / 2;
+  katanaGroup.add(tsuba);
+
+  // Habaki
+  const habaki = new THREE.Mesh(new THREE.BoxGeometry(0.012, 0.026, 0.028), brassMat);
+  habaki.position.z = 0.014;
+  katanaGroup.add(habaki);
+
+  // Curved Steel Blade extending +Z (0.028 -> 0.80)
+  const bladeMat = new THREE.MeshPhysicalMaterial({
+    map: bladeTex,
+    color: 0xeaf2fa,
+    metalness: 0.94,
+    roughness: 0.11,
+    clearcoat: 0.9,
+  });
+  const bladeCurve = new THREE.CatmullRomCurve3([
+    new THREE.Vector3(0, 0.000, 0.02),
+    new THREE.Vector3(0, 0.003, 0.28),
+    new THREE.Vector3(0, 0.014, 0.55),
+    new THREE.Vector3(0, 0.032, 0.80),
+  ]);
+  const bladeGeo = new THREE.TubeGeometry(bladeCurve, 24, 0.013, 6, false);
+  const bladeMesh = new THREE.Mesh(bladeGeo, bladeMat);
+  bladeMesh.scale.set(0.22, 1.05, 1.0);
+  bladeMesh.castShadow = true;
+  katanaGroup.add(bladeMesh);
+}
+
+// ============================================================================
+// 14. SWORD SLASH LIGHT ARC (水月一閃)
+// ============================================================================
+const slashUniforms = {
+  uProgress: { value: 0.0 },
+  uOpacity: { value: 0.0 },
+};
+const slashArcGeo = new THREE.RingGeometry(1.15, 2.35, 72, 1, -Math.PI * 0.45, Math.PI * 1.1);
+slashArcGeo.rotateX(-Math.PI / 2);
+const slashArcMat = new THREE.ShaderMaterial({
+  transparent: true,
+  depthWrite: false,
+  blending: THREE.AdditiveBlending,
+  side: THREE.DoubleSide,
+  uniforms: slashUniforms,
+  vertexShader: `
+    varying vec2 vUv;
+    varying vec3 vPos;
+    void main() {
+      vUv = uv;
+      vPos = position;
+      gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+    }
+  `,
+  fragmentShader: `
+    uniform float uProgress;
+    uniform float uOpacity;
+    varying vec2 vUv;
+    varying vec3 vPos;
+    void main() {
+      float angle = atan(vPos.z, vPos.x); // -pi to pi
+      float normA = clamp((angle + 1.5) / 3.4, 0.0, 1.0);
+      float trail = smoothstep(max(0.0, uProgress - 0.65), uProgress, normA) * step(normA, uProgress + 0.02);
+      float r = length(vPos.xz);
+      float radial = smoothstep(1.15, 2.15, r) * smoothstep(2.38, 2.10, r);
+      vec3 col = mix(vec3(0.35, 0.88, 1.35), vec3(1.5, 1.6, 1.8), radial);
+      float alpha = trail * radial * uOpacity;
+      gl_FragColor = vec4(col * alpha, alpha);
+    }
+  `,
+});
+const slashArcMesh = new THREE.Mesh(slashArcGeo, slashArcMat);
+slashArcMesh.position.set(0, 1.48, 1.65);
+scene.add(slashArcMesh);
+
+// ============================================================================
+// 15. ANALYTICAL WATER PHASE & TIME FUNCTIONS
+// ============================================================================
+// Exact piecewise integral so phase(0) = 0 and phase(50) = 20.0 (integer cycles!)
+function getWaterState(t) {
+  let raw = 0;
+  let speed = 1.0;
+
+  if (t < 20.02) {
+    raw = t;
+    speed = 1.0;
+  } else if (t < 20.32) {
+    const u = (t - 20.02) / 0.30;
+    raw = 20.02 + 0.30 * (u - u * u * u + 0.5 * u * u * u * u);
+    speed = 1.0 - (3 * u * u - 2 * u * u * u);
+  } else if (t < 32.15) {
+    raw = 20.17;
+    speed = 0.0;
+  } else if (t < 33.65) {
+    const u = (t - 32.15) / 1.50;
+    raw = 20.17 + 1.50 * (u * u * u - 0.5 * u * u * u * u);
+    speed = 3 * u * u - 2 * u * u * u;
+  } else {
+    raw = 20.92 + (t - 33.65);
+    speed = 1.0;
+  }
+
+  return {
+    phase: raw * (20.0 / 37.27),
+    freeze: 1.0 - speed,
+  };
+}
+
+// ============================================================================
+// 16. MASTER POSE & KATANA KINEMATICS
+// ============================================================================
+const _vA = new THREE.Vector3();
+const _vB = new THREE.Vector3();
+const _qA = new THREE.Quaternion();
+const _qB = new THREE.Quaternion();
+const _m4 = new THREE.Matrix4();
+
+function updateMaster(t) {
+  // Subtle natural breath when still
+  const breath = Math.sin(t * 1.4) * (1.0 - smoothstep(19.9, 20.2, t) * (1.0 - smoothstep(37.5, 41.0, t)));
+
+  // Stand amount: 0 = seiza kneeling, 1 = balanced crouched iaido stance
+  const standUp = smootherstep(28.0, 31.0, t) * (1.0 - smootherstep(38.0, 42.2, t));
+
+  // Eyes open at t=20.05s, stay sharp until t=43.0s, gently close for loop
+  const eyesOpen = smoothstep(20.02, 20.16, t) * (1.0 - smoothstep(42.5, 44.0, t));
+  for (const lid of eyelids) {
+    lid.rotation.x = lerp(0.05, -0.78, eyesOpen);
+  }
+
+  // Pelvis & leg height: seiza pelvis at y=0.28, standing crouch pelvis at y=0.72
+  pelvis.position.set(0, lerp(0.28, 0.72, standUp), lerp(0.0, -0.15, standUp));
+
+  // Legs: Seiza folds thighs forward-down & shins tucked back; Standing opens legs firmly
+  legL.hip.rotation.set(lerp(-1.25, -0.45, standUp), 0, lerp(-0.12, -0.16, standUp));
+  legL.knee.rotation.set(lerp(2.55, 0.78, standUp), 0, 0);
+  legR.hip.rotation.set(lerp(-1.25, 0.25, standUp), 0, lerp(0.12, 0.16, standUp));
+  legR.knee.rotation.set(lerp(2.55, 0.45, standUp), 0, 0);
+
+  hakamaSkirt.scale.set(
+    lerp(1.06, 1.0, standUp),
+    lerp(0.68, 1.55, standUp),
+    lerp(1.18, 1.0, standUp)
+  );
+  hakamaSkirt.position.y = lerp(0.06, -0.12, standUp);
+
+  // Slash & Noto timing
+  const preDraw = smoothstep(28.6, 31.3, t) * (1.0 - smoothstep(31.55, 31.8, t));
+  const slashSwing = smoothstep(31.55, 32.02, t) * (1.0 - smoothstep(34.5, 36.6, t));
+  const notoBlend = smoothstep(34.6, 36.8, t) * (1.0 - smoothstep(37.4, 38.4, t));
+
+  // Torso lean & twist
+  const torsoTwist = lerp(0, 0.35, preDraw) + lerp(0, -0.78, slashSwing) + lerp(0, 0.18, notoBlend);
+  const torsoLean = lerp(0.03, 0.16, standUp) + breath * 0.015;
+  torsoGroup.rotation.set(torsoLean, torsoTwist, 0);
+
+  // Head look: slight serene tilt down in meditation -> lifts boldly at t=20.1s!
+  const headLift = smoothstep(20.02, 20.6, t) * (1.0 - smoothstep(42.2, 44.5, t));
+  headGroup.rotation.set(
+    lerp(0.16, -0.02, headLift) - torsoLean * 0.6,
+    -torsoTwist * 0.55,
+    0
+  );
+
+  // Left Arm: rests on left knee/hip -> grips saya mouth during draw/noto -> balances back during slash
+  armL.shoulder.rotation.set(
+    lerp(-0.42, -0.58, standUp) + slashSwing * 0.55,
+    0,
+    lerp(-0.18, -0.28, standUp) - slashSwing * 0.25
+  );
+  armL.elbow.rotation.set(lerp(-1.15, -1.05, standUp) + slashSwing * 0.45, 0, 0.35);
+
+  // Right Arm: rests calmly in lap -> reaches across to tsuka -> explodes across right-to-left or left-to-right!
+  // Base meditation pose
+  let rShX = -0.45, rShY = 0.0, rShZ = 0.18;
+  let rElX = -1.18, rElZ = -0.38;
+
+  if (t >= 28.4 && t < 31.55) {
+    const k = smoothstep(28.4, 31.2, t);
+    rShX = lerp(rShX, -0.72, k);
+    rShY = lerp(rShY, -0.45, k);
+    rShZ = lerp(rShZ, -0.35, k);
+    rElX = lerp(rElX, -1.05, k);
+    rElZ = lerp(rElZ, -0.15, k);
+  } else if (t >= 31.55 && t < 34.6) {
+    const sw = smoothstep(31.55, 31.98, t);
+    rShX = lerp(-0.72, -1.38, sw);
+    rShY = lerp(-0.45, 0.55, sw);
+    rShZ = lerp(-0.35, 0.72, sw);
+    rElX = lerp(-1.05, -0.22, sw);
+    rElZ = lerp(-0.15, 0.0, sw);
+  } else if (t >= 34.6 && t < 38.2) {
+    const k1 = smoothstep(34.6, 36.2, t);
+    const k2 = smoothstep(36.6, 38.2, t);
+    rShX = lerp(-1.38, -0.72, k1);
+    rShX = lerp(rShX, -0.45, k2);
+    rShY = lerp(0.55, -0.40, k1);
+    rShY = lerp(rShY, 0.0, k2);
+    rShZ = lerp(0.72, -0.32, k1);
+    rShZ = lerp(rShZ, 0.18, k2);
+    rElX = lerp(-0.22, -1.05, k1);
+    rElX = lerp(rElX, -1.18, k2);
+    rElZ = lerp(0.0, -0.38, k2);
+  }
+  armR.shoulder.rotation.set(rShX, rShY, rShZ);
+  armR.elbow.rotation.set(rElX, 0, rElZ);
+
+  // Subtle kimono sleeve wind flutter during sword slash
+  const wind = smoothstep(31.6, 32.1, t) * (1.0 - smoothstep(32.5, 34.5, t));
+  armL.sleeve.rotation.z = -wind * 0.35;
+  armR.sleeve.rotation.z = wind * 0.42;
+
+  // Update world matrices so katana matches exact saya/hand positions!
+  masterRoot.updateMatrixWorld(true);
+
+  // Katana transform:
+  // 1. Inside Saya (with koiguchi click at t=20.05..28.5)
+  const koiguchi = smoothstep(20.03, 20.16, t) * (1.0 - smoothstep(37.0, 37.6, t));
+  const slideOut = smoothstep(30.9, 31.65, t) * (1.0 - smoothstep(36.0, 37.1, t));
+  const sayaSlide = koiguchi * 0.03 + slideOut * 0.78;
+
+  _vA.set(0, 0, 0.28 + sayaSlide);
+  sayaGroup.localToWorld(_vA);
+  sayaGroup.getWorldQuaternion(_qA);
+
+  // 2. Right Hand grip pose (blade projecting smoothly forward-outward from hand)
+  _vB.set(0, -0.02, 0.02);
+  armR.hand.localToWorld(_vB);
+  armR.hand.getWorldQuaternion(_qB);
+  // Orient blade perpendicular to forearm in cutting plane
+  const handOffsetQ = new THREE.Quaternion().setFromEuler(new THREE.Euler(-1.42, 0.15, -1.55));
+  _qB.multiply(handOffsetQ);
+
+  // Blend cleanly from Saya to Right Hand during the strike & back during Noto
+  const inHand = smoothstep(31.52, 31.78, t) * (1.0 - smoothstep(35.8, 36.4, t));
+  katanaGroup.position.lerpVectors(_vA, _vB, inHand);
+  katanaGroup.quaternion.slerpQuaternions(_qA, _qB, inHand);
+}
+
+// ============================================================================
+// 17. HERO MAPLE LEAF TRAJECTORY & RIPPLE TRIGGERS
+// ============================================================================
+const LEAF_LAND_X = 0.85;
+const LEAF_LAND_Z = 2.80;
+
+function updateHeroLeaf(t) {
+  if (t < 11.0) {
+    // Perched on overhanging maple branch waiting to detach
+    heroLeafMesh.visible = true;
+    heroLeafMesh.position.set(1.25, 6.26, 2.78);
+    heroLeafMesh.rotation.set(0.3 + Math.sin(t * 2.1) * 0.08, 0.4, Math.cos(t * 1.7) * 0.06);
+  } else if (t < 20.0) {
+    // Graceful spiral slow-motion flutter down onto the glassy pool
+    heroLeafMesh.visible = true;
+    const u = (t - 11.0) / 9.0; // 0 -> 1
+    const y = lerp(6.26, 0.008, Math.pow(u, 0.92));
+    const spiral = (1.0 - u) * 0.85;
+    const ang = u * Math.PI * 3.2;
+    const x = lerp(1.25, LEAF_LAND_X, u) + Math.sin(ang) * spiral * 0.65;
+    const z = lerp(2.78, LEAF_LAND_Z, u) + Math.cos(ang * 0.8) * spiral * 0.45;
+    heroLeafMesh.position.set(x, y, z);
+    heroLeafMesh.rotation.set(
+      Math.sin(t * 2.4) * 0.65 * (1 - u * 0.6) - 1.35 * u,
+      t * 1.35,
+      Math.cos(t * 2.1) * 0.72 * (1 - u * 0.6)
+    );
+  } else if (t < 32.0) {
+    // Resting serenely at the center of the luminous ripple
+    heroLeafMesh.visible = true;
+    heroLeafMesh.position.set(LEAF_LAND_X, 0.006, LEAF_LAND_Z);
+    heroLeafMesh.rotation.set(-Math.PI / 2 + 0.04, 1.9, 0.02);
+  } else if (t < 47.0) {
+    // Gently carried by the sword wave and slowly drifting off-frame for a clean loop
+    heroLeafMesh.visible = true;
+    const u = (t - 32.0) / 15.0;
+    const hop = smoothstep(32.0, 32.4, t) * (1.0 - smoothstep(32.4, 33.4, t)) * 0.14;
+    heroLeafMesh.position.set(
+      LEAF_LAND_X + u * 2.6,
+      0.006 + hop,
+      LEAF_LAND_Z + u * 2.2
+    );
+    heroLeafMesh.rotation.set(-Math.PI / 2 + hop * 2.0, 1.9 + u * 2.2, 0.03);
+    heroLeafMesh.scale.setScalar(1.0 - smoothstep(44.0, 47.0, t));
+  } else {
+    heroLeafMesh.visible = false;
+    heroLeafMesh.scale.setScalar(1.0);
+  }
+}
+
+// ============================================================================
+// 18. CINEMATIC CAMERA CHOREOGRAPHY (50-SECOND LOOP)
+// ============================================================================
+const camPos = new THREE.Vector3();
+const camLook = new THREE.Vector3();
+
+function getCameraState(t) {
+  let fov = 44;
+
+  if (t < 6.0) {
+    // ACT 1A: Wide establishing crane gliding smoothly forward over the plunge pool
+    const k = smootherstep(0, 6.0, t);
+    camPos.set(lerp(5.4, 2.9, k), lerp(2.5, 1.55, k), lerp(9.4, 6.2, k));
+    camLook.set(lerp(0.0, 0.0, k), lerp(4.6, 1.85, k), lerp(-5.0, -1.5, k));
+    fov = lerp(46, 42, k);
+  } else if (t < 11.0) {
+    // ACT 1B: Calm front-3/4 push-in on the meditating Master
+    const k = smootherstep(6.0, 11.0, t);
+    camPos.set(lerp(-2.5, -1.55, k), lerp(1.18, 1.10, k), lerp(-1.5, -0.25, k));
+    camLook.set(0.0, lerp(1.02, 1.06, k), 1.8);
+    fov = lerp(40, 35, k);
+  } else if (t < 16.5) {
+    // ACT 2A: Tracking the single crimson maple leaf detaching & spiraling down
+    const k = smootherstep(11.0, 16.5, t);
+    const lx = heroLeafMesh.position.x;
+    const ly = heroLeafMesh.position.y;
+    const lz = heroLeafMesh.position.z;
+    camPos.set(lx + lerp(1.1, 1.6, k), ly + lerp(0.35, 0.45, k), lz + lerp(1.2, 1.8, k));
+    camLook.set(lerp(lx, 0.2, k * 0.45), lerp(ly, ly - 0.5, k), lerp(lz, 1.6, k * 0.35));
+    fov = 38;
+  } else if (t < 20.65) {
+    // ACT 2B / TOUCH: Water-level obsidian mirror shot! Leaf kisses water at t=20.00s!
+    const k = smootherstep(16.5, 20.65, t);
+    camPos.set(lerp(2.45, 2.25, k), lerp(0.42, 0.34, k), lerp(4.85, 4.55, k));
+    camLook.set(lerp(0.55, 0.25, k), lerp(0.32, 0.72, k), lerp(2.2, 0.4, k));
+    fov = lerp(38, 36, k);
+  } else if (t < 23.0) {
+    // ACT 3A: Tight close-up on Master's eyes & katana guard click
+    const k = smootherstep(20.65, 23.0, t);
+    camPos.set(lerp(-0.85, -0.95, k), lerp(1.12, 1.10, k), lerp(0.55, 0.45, k));
+    camLook.set(0.0, 1.07, 1.82);
+    fov = lerp(30, 32, k);
+  } else if (t < 28.5) {
+    // ACT 3B: Sweeping orbit around Master & rising suspended water pearls
+    const k = smootherstep(23.0, 28.5, t);
+    const angle = lerp(-0.55, 1.05, k);
+    const rad = lerp(3.4, 4.3, k);
+    camPos.set(Math.sin(angle) * rad, lerp(1.05, 1.35, k), 1.8 + Math.cos(angle) * rad);
+    camLook.set(0.0, lerp(1.05, 1.45, k), lerp(1.8, 0.0, k * 0.5));
+    fov = 42;
+  } else if (t < 33.8) {
+    // ACT 4A: Hero low-angle stance, explosive slash & waterfall cleaving in two!
+    const k = smootherstep(28.5, 33.8, t);
+    camPos.set(lerp(2.85, 3.25, k), lerp(0.95, 1.25, k), lerp(4.5, 5.2, k));
+    camLook.set(0.0, lerp(1.35, 2.8, k), lerp(0.5, -4.5, k));
+    fov = lerp(42, 48, smoothstep(31.4, 32.5, t));
+  } else if (t < 38.8) {
+    // ACT 4B: Reverse-side wide shot showing rainbow arch, swirling mist & clean Noto
+    const k = smootherstep(33.8, 38.8, t);
+    camPos.set(lerp(-4.8, -3.9, k), lerp(2.3, 1.9, k), lerp(5.4, 5.9, k));
+    camLook.set(0.0, lerp(2.8, 1.9, k), lerp(-4.5, -1.5, k));
+    fov = lerp(47, 44, k);
+  } else {
+    // ACT 5: Return to stillness & exact opening camera coordinates (5.4, 2.5, 9.4) -> (0, 4.6, -5.0)
+    const k = smootherstep(38.8, 50.0, t);
+    camPos.set(lerp(-3.9, 5.4, k), lerp(1.9, 2.5, k), lerp(5.9, 9.4, k));
+    camLook.set(0.0, lerp(1.9, 4.6, k), lerp(-1.5, -5.0, k));
+    fov = lerp(44, 46, k);
+  }
+
+  camera.position.copy(camPos);
+  camera.lookAt(camLook);
+  if (Math.abs(camera.fov - fov) > 0.01) {
+    camera.fov = fov;
+    camera.updateProjectionMatrix();
+  }
+}
+
+// ============================================================================
+// 19. DYNAMIC UPDATES & MAIN ANIMATION LOOP (PURE rAF TIMESTAMP)
+// ============================================================================
+const dummyObj = new THREE.Object3D();
+const tmpCol = new THREE.Color();
+
+function updateParticlesAndCreatures(t, waterState) {
+  const { phase, freeze } = waterState;
+
+  // 1. Waterfall mist billows (frozen when water freezes!)
+  for (let i = 0; i < mistCount; i++) {
+    const m = mistData[i];
+    const drift = (phase * 0.45 * m.speed + m.phase) % 1.0;
+    const expand = 1.0 + Math.sin(phase * 1.2 + m.phase) * 0.2;
+    const burst = smoothstep(31.8, 33.2, t) * (1.0 - smoothstep(33.5, 38.0, t));
+    dummyObj.position.set(
+      m.x + Math.sin(phase * 0.8 + m.phase) * 0.8,
+      m.y + drift * 1.4 + burst * 1.8,
+      m.z + drift * 1.5 + burst * 3.5
+    );
+    dummyObj.quaternion.copy(camera.quaternion);
+    dummyObj.scale.setScalar(m.scale * expand * (1 + burst * 0.8));
+    dummyObj.updateMatrix();
+    mistInstanced.setMatrixAt(i, dummyObj.matrix);
+  }
+  mistInstanced.instanceMatrix.needsUpdate = true;
+
+  // 2. 180 Drifting Canyon Leaves (freeze during 20..32, swirl on slash!)
+  const leafTime = phase * 1.8;
+  const swirlBoost = smoothstep(31.7, 32.3, t) * (1.0 - smoothstep(33.8, 39.5, t));
+  for (let i = 0; i < driftCount; i++) {
+    const d = driftData[i];
+    const yCycle = ((d.baseY - leafTime * d.fallSpeed) % 14.0 + 14.0) % 14.0 + 0.35;
+    const ang = leafTime * 0.5 * d.swayFreq + d.phase + swirlBoost * 4.5;
+    dummyObj.position.set(
+      d.baseX + Math.sin(ang) * (0.9 + swirlBoost * 3.2),
+      yCycle + swirlBoost * 1.2,
+      d.baseZ + Math.cos(ang * 0.8) * (0.8 + swirlBoost * 2.5)
+    );
+    dummyObj.rotation.set(ang * 1.4, ang, ang * 0.7);
+    dummyObj.scale.setScalar(d.scale);
+    dummyObj.updateMatrix();
+    driftInstanced.setMatrixAt(i, dummyObj.matrix);
+  }
+  driftInstanced.instanceMatrix.needsUpdate = true;
+
+  // 3. 1,200 Suspended Water Pearls! Rise off water at 20.5..32, burst outward at 32..38
+  const riseProgress = smootherstep(20.5, 29.0, t) * (1.0 - smootherstep(34.5, 39.0, t));
+  const burstProgress = smoothstep(31.8, 34.5, t);
+  const pearlFade = smoothstep(20.2, 21.5, t) * (1.0 - smoothstep(36.0, 39.0, t));
+
+  for (let i = 0; i < dropCount; i++) {
+    const d = dropData[i];
+    const swirl = d.angle + riseProgress * 0.6 + burstProgress * 0.9;
+    const r = d.rad * (1.0 + burstProgress * 0.75);
+    const y = lerp(-0.2, d.riseH, riseProgress) + Math.sin(t * 1.5 + d.phase) * 0.08 * riseProgress;
+    dummyObj.position.set(Math.cos(swirl) * r, y, Math.sin(swirl) * r - 0.5);
+    dummyObj.rotation.set(0, 0, 0);
+    dummyObj.scale.setScalar(d.size * pearlFade);
+    dummyObj.updateMatrix();
+    dropInstanced.setMatrixAt(i, dummyObj.matrix);
+  }
+  dropInstanced.instanceMatrix.needsUpdate = true;
+
+  // 4. Golden Koi swimming peacefully below foreground water (0..19.5s & 42..50s)
+  const koiVis = 1.0 - smoothstep(19.0, 20.0, t) * (1.0 - smoothstep(42.0, 44.5, t));
+  for (const koi of koiList) {
+    const kt = t * 0.42 + koi.seedOffset;
+    const x = Math.sin(kt) * 2.2 + 0.5;
+    const z = Math.cos(kt * 0.85) * 2.0 + 4.8;
+    const dx = Math.cos(kt) * 2.2 * 0.42;
+    const dz = -Math.sin(kt * 0.85) * 2.0 * 0.42 * 0.85;
+    koi.grp.position.set(x, -0.28 + Math.sin(kt * 2.0) * 0.04, z);
+    koi.grp.rotation.y = Math.atan2(dx, dz);
+    koi.grp.scale.setScalar(koiVis);
+    koi.tailPivot.rotation.y = Math.sin(t * 7.5 + koi.seedOffset) * 0.35;
+  }
+
+  // 5. Dragonfly hovering near stone (3.1, 0.4, 3.8) at t=0..10.2s, darting away cleanly!
+  if (t < 11.2 || t > 46.5) {
+    dragonfly.visible = true;
+    const dart = t < 11.2 ? smoothstep(9.8, 11.1, t) : 1.0 - smoothstep(46.5, 48.5, t);
+    dragonfly.position.set(
+      lerp(3.15 + Math.sin(t * 2.6) * 0.12, 7.5, dart),
+      lerp(0.62 + Math.cos(t * 3.8) * 0.05, 3.8, dart),
+      lerp(3.85 + Math.cos(t * 2.1) * 0.10, -2.0, dart)
+    );
+    dragonfly.rotation.set(0.08, -0.6 + dart * 1.4, Math.sin(t * 4.0) * 0.08);
+    for (const w of dfWings) {
+      w.pivot.rotation.z = w.side * Math.sin(t * 92.0 + w.phase) * 0.52;
+    }
+  } else {
+    dragonfly.visible = false;
+  }
+}
+
+function updateEffectsAndAtmosphere(t, waterState) {
+  const { phase, freeze } = waterState;
+
+  // Waterfall & Water Uniforms
+  waterfallUniforms.uWaterPhase.value = phase;
+  waterfallUniforms.uFreeze.value = freeze;
+  const parting = smoothstep(32.02, 32.35, t) * (1.0 - smoothstep(33.8, 37.8, t));
+  waterfallUniforms.uParting.value = parting;
+
+  const slashFlash = smoothstep(31.65, 32.0, t) * (1.0 - smoothstep(32.1, 33.8, t));
+  waterfallUniforms.uSlashGlow.value = slashFlash;
+
+  waterUniforms.uWaterPhase.value = phase;
+  waterUniforms.uTime.value = t;
+  waterUniforms.uFreeze.value = freeze;
+  waterUniforms.uLeafRippleAge.value = t >= 20.0 ? (t - 20.0) : -1.0;
+  waterUniforms.uSlashRippleAge.value = t >= 32.0 ? (t - 32.0) : -1.0;
+
+  // Sky & Fog Shift during Freeze -> Slash Flash -> Warm Return
+  skyUniforms.uFreeze.value = freeze;
+  skyUniforms.uFlash.value = slashFlash;
+  scene.fog.color.copy(baseFogColor).lerp(freezeFogColor, freeze * 0.85);
+  waterfallUniforms.uFogColor.value.copy(scene.fog.color);
+  waterUniforms.uFogColor.value.copy(scene.fog.color);
+
+  // Rainbow Prism Arch revealed behind the parted waterfall!
+  rainbowUniforms.uIntensity.value =
+    smoothstep(32.2, 33.2, t) * (1.0 - smoothstep(38.0, 43.0, t));
+
+  // Sword Slash Light Arc
+  if (t >= 31.55 && t <= 33.6) {
+    slashArcMesh.visible = true;
+    slashUniforms.uProgress.value = smoothstep(31.55, 32.05, t);
+    slashUniforms.uOpacity.value = 1.0 - smoothstep(32.15, 33.55, t);
+    const expand = 1.0 + smoothstep(31.95, 33.55, t) * 2.2;
+    slashArcMesh.scale.setScalar(expand);
+  } else {
+    slashArcMesh.visible = false;
+  }
+
+  // Dynamic Light Modulation
+  sunLight.color.setHex(0xffb978).lerp(new THREE.Color(0x7ab8ff), freeze * 0.65);
+  sunLight.intensity = lerp(3.0, 2.2, freeze) + slashFlash * 2.2;
+  slashLight.intensity = slashFlash * 6.5;
+  rayMat.uniforms.uOpacity.value = lerp(0.075, 0.035, freeze) + slashFlash * 0.09;
+  bloomPass.strength = 0.34 + freeze * 0.10 + slashFlash * 0.25;
+}
+
+// ============================================================================
+// 20. WINDOW RESIZE & DETERMINISTIC RENDER LOOP
+// ============================================================================
+window.addEventListener('resize', () => {
+  const w = window.innerWidth;
+  const h = window.innerHeight;
+  const dpr = getDPR();
+  camera.aspect = w / h;
+  camera.updateProjectionMatrix();
+  renderer.setPixelRatio(dpr);
+  renderer.setSize(w, h);
+  composer.setPixelRatio(dpr);
+  composer.setSize(w, h);
+  const rSize = clamp(Math.floor(Math.max(w, h) * 0.75), 512, 1280);
+  reflectTarget.setSize(rSize, rSize);
+});
+
+let startTime = null;
+
+function animate(timestamp) {
+  requestAnimationFrame(animate);
+  if (startTime === null) startTime = timestamp;
+  const elapsed = (timestamp - startTime) / 1000.0;
+  const t = ((elapsed % DURATION) + DURATION) % DURATION;
+
+  const waterState = getWaterState(t);
+
+  updateHeroLeaf(t);
+  updateMaster(t);
+  getCameraState(t);
+  updateParticlesAndCreatures(t, waterState);
+  updateEffectsAndAtmosphere(t, waterState);
+
+  // Planar Reflection Pass for Glassy Plunge Pool
+  reflectCam.position.set(camera.position.x, -camera.position.y, camera.position.z);
+  reflectCam.fov = camera.fov;
+  reflectCam.aspect = camera.aspect;
+  reflectCam.near = camera.near;
+  reflectCam.far = camera.far;
+  reflectCam.updateProjectionMatrix();
+  reflectCam.up.set(0, 1, 0);
+  reflectCam.lookAt(camLook.x, -camLook.y, camLook.z);
+  reflectCam.updateMatrixWorld();
+
+  waterUniforms.uReflectMatrix.value.multiplyMatrices(
+    reflectCam.projectionMatrix,
+    reflectCam.matrixWorldInverse
+  );
+
+  waterMesh.visible = false;
+  underwaterGroup.visible = false;
+  renderer.setRenderTarget(reflectTarget);
+  renderer.clear();
+  renderer.render(scene, reflectCam);
+  renderer.setRenderTarget(null);
+  waterMesh.visible = true;
+  underwaterGroup.visible = true;
+
+  // Main HDR Post-Processed Render
+  composer.render();
+}
+
+requestAnimationFrame(animate);
+</script>
+</body>
+</html>

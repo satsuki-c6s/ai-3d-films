@@ -1,0 +1,2596 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title></title>
+<style>
+  *, *::before, *::after { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body {
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: #06090e;
+  }
+  canvas {
+    display: block;
+    width: 100vw;
+    height: 100vh;
+  }
+</style>
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
+  }
+}
+</script>
+</head>
+<body>
+<script type="module">
+import * as THREE from 'three';
+import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
+
+// ============================================================
+// CONSTANTS & DETERMINISTIC UTILITIES
+// ============================================================
+const LOOP = 50.0;
+const LEAF_IMPACT_T = 25.5;
+const LEAF_IMPACT_POS = new THREE.Vector3(2.35, 0.025, -1.35);
+const MASTER_POS = new THREE.Vector3(0.0, 0.72, -3.2);
+const WATERFALL_Z = -15.5;
+const WATERFALL_TOP_Y = 21.8;
+
+function mulberry32(seed) {
+  let a = seed >>> 0;
+  return () => {
+    a |= 0;
+    a = (a + 0x6d2b79f5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+function hash2(x, y) {
+  const s = Math.sin(x * 127.1 + y * 311.7) * 43758.5453123;
+  return s - Math.floor(s);
+}
+
+function noise2(x, y) {
+  const xi = Math.floor(x), yi = Math.floor(y);
+  const xf = x - xi, yf = y - yi;
+  const u = xf * xf * (3 - 2 * xf);
+  const v = yf * yf * (3 - 2 * yf);
+  const a = hash2(xi, yi);
+  const b = hash2(xi + 1, yi);
+  const c = hash2(xi, yi + 1);
+  const d = hash2(xi + 1, yi + 1);
+  return a + (b - a) * u + (c - a) * v + (a - b - c + d) * u * v;
+}
+
+function fbm2(x, y, oct = 4) {
+  let val = 0, amp = 0.5, freq = 1.0;
+  for (let i = 0; i < oct; i++) {
+    val += amp * noise2(x * freq, y * freq);
+    freq *= 2.04;
+    amp *= 0.5;
+  }
+  return val;
+}
+
+function clamp(v, lo, hi) { return Math.max(lo, Math.min(hi, v)); }
+function lerp(a, b, t) { return a + (b - a) * t; }
+function smoothstep(e0, e1, x) {
+  const t = clamp((x - e0) / (e1 - e0), 0, 1);
+  return t * t * (3 - 2 * t);
+}
+function smootherstep(e0, e1, x) {
+  const t = clamp((x - e0) / (e1 - e0), 0, 1);
+  return t * t * t * (t * (t * 6 - 15) + 10);
+}
+function easeOutCubic(x) { const t = clamp(x, 0, 1); return 1 - Math.pow(1 - t, 3); }
+function easeInOutCubic(x) {
+  const t = clamp(x, 0, 1);
+  return t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
+}
+
+// ============================================================
+// TIMELINE ENVELOPE & DETERMINISTIC FLOW INTEGRAL
+// ============================================================
+// Instantaneous waterfall speed: normal -> slowmo near leaf drop -> frozen -> gentle reverse -> flowing again
+function computeFlowSpeed(t) {
+  if (t < 21.8) return 1.0;
+  if (t < 25.5) {
+    // Slows dramatically as the leaf nears the water
+    const k = smootherstep(21.8, 25.48, t);
+    return lerp(1.0, 0.04, k);
+  }
+  if (t < 25.9) {
+    // Sharp snap to dead stillness right after impact ripple
+    return lerp(0.04, 0.0, smootherstep(25.5, 25.88, t));
+  }
+  if (t < 30.2) {
+    // Time completely frozen!
+    return 0.0;
+  }
+  if (t < 33.4) {
+    // Subtle eerie reverse flow as the Master awakens
+    const p = smoothstep(30.2, 31.8, t) * (1.0 - smoothstep(32.5, 33.4, t));
+    return -0.58 * p;
+  }
+  if (t < 42.4) {
+    // Gentle slow-motion parted curtains soaring upward internally
+    const up = smoothstep(33.4, 34.8, t) * (1.0 - smoothstep(40.8, 42.4, t));
+    return lerp(0.28, -0.35, up);
+  }
+  // Smooth return to serene normal cascade by t = 47.0..50.0
+  return lerp(0.28, 1.0, smoothstep(42.4, 46.8, t));
+}
+
+// Pre-bake deterministic cumulative flow integral across LOOP
+const FLOW_SAMPLES = 4000;
+const flowTable = new Float32Array(FLOW_SAMPLES + 1);
+{
+  const dt = LOOP / FLOW_SAMPLES;
+  flowTable[0] = 0;
+  for (let i = 1; i <= FLOW_SAMPLES; i++) {
+    const tMid = (i - 0.5) * dt;
+    flowTable[i] = flowTable[i - 1] + computeFlowSpeed(tMid) * dt;
+  }
+}
+
+function sampleFlowOffset(t) {
+  const f = (clamp(t, 0, LOOP) / LOOP) * FLOW_SAMPLES;
+  const idx = Math.min(Math.floor(f), FLOW_SAMPLES - 1);
+  const frac = f - idx;
+  return lerp(flowTable[idx], flowTable[idx + 1], frac);
+}
+
+function getTimeState(t) {
+  const flowSpeed = computeFlowSpeed(t);
+  const flowOffset = sampleFlowOffset(t);
+  const freezeAmt = smoothstep(24.9, 25.75, t) * (1.0 - smoothstep(33.0, 35.6, t));
+  const reverseAmt = smoothstep(30.0, 31.6, t) * (1.0 - smoothstep(33.0, 34.5, t));
+  const partAmt = smootherstep(32.9, 36.2, t) * (1.0 - smootherstep(41.8, 46.8, t));
+  const ascendAmt = smootherstep(33.2, 36.8, t) * (1.0 - smootherstep(41.6, 45.6, t));
+  const dawnBurst = smootherstep(33.0, 36.4, t) * (1.0 - smootherstep(42.2, 47.8, t));
+  const kiRingAmt = smoothstep(25.4, 27.2, t) * (1.0 - smoothstep(42.5, 46.0, t));
+  const standAmt = smootherstep(31.8, 34.6, t) * (1.0 - smootherstep(43.0, 47.2, t));
+  const rippleAge = t - LEAF_IMPACT_T;
+  const leafLanded = smoothstep(LEAF_IMPACT_T - 0.08, LEAF_IMPACT_T + 0.04, t);
+  const masterAwake = smoothstep(26.2, 29.0, t) * (1.0 - smoothstep(44.0, 48.0, t));
+  return {
+    t,
+    flowSpeed,
+    flowOffset,
+    freezeAmt,
+    reverseAmt,
+    partAmt,
+    ascendAmt,
+    dawnBurst,
+    kiRingAmt,
+    standAmt,
+    rippleAge,
+    leafLanded,
+    masterAwake
+  };
+}
+
+// ============================================================
+// RENDERER, SCENE, CAMERA, POST-PROCESSING
+// ============================================================
+const renderer = new THREE.WebGLRenderer({
+  antialias: true,
+  powerPreference: 'high-performance'
+});
+renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+renderer.setSize(window.innerWidth, window.innerHeight);
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.05;
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+document.body.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color('#0c1421');
+const fog = new THREE.FogExp2('#152236', 0.0175);
+scene.fog = fog;
+
+const camera = new THREE.PerspectiveCamera(42, window.innerWidth / window.innerHeight, 0.08, 180);
+
+const composer = new EffectComposer(renderer);
+const renderPass = new RenderPass(scene, camera);
+composer.addPass(renderPass);
+const bloomPass = new UnrealBloomPass(
+  new THREE.Vector2(window.innerWidth, window.innerHeight),
+  0.38,
+  0.55,
+  0.80
+);
+composer.addPass(bloomPass);
+const outputPass = new OutputPass();
+composer.addPass(outputPass);
+
+// ============================================================
+// PROCEDURAL PBR TEXTURES (OFFSCREEN CANVAS)
+// ============================================================
+function makeCanvas(w, h) {
+  const c = document.createElement('canvas');
+  c.width = w;
+  c.height = h;
+  return { c, ctx: c.getContext('2d') };
+}
+
+function makeRockTextures(seed = 11, mossy = true) {
+  const size = 512;
+  const colC = makeCanvas(size, size);
+  const bumpC = makeCanvas(size, size);
+  const roughC = makeCanvas(size, size);
+  const rng = mulberry32(seed);
+  const imgC = colC.ctx.createImageData(size, size);
+  const imgB = bumpC.ctx.createImageData(size, size);
+  const imgR = roughC.ctx.createImageData(size, size);
+
+  for (let y = 0; y < size; y++) {
+    const v = y / size;
+    for (let x = 0; x < size; x++) {
+      const u = x / size;
+      // Seamless-ish periodic noise via domain fold
+      const sx = Math.cos(u * Math.PI * 2) * 1.4 + 2.0;
+      const sy = Math.sin(u * Math.PI * 2) * 1.4 + 2.0;
+      const n1 = fbm2(sx * 1.6 + v * 1.2, sy * 1.6 + v * 5.2, 5);
+      const n2 = fbm2(u * 12.0 + seed * 0.1, v * 16.0, 4);
+      const strata = 0.5 + 0.5 * Math.sin(v * 34.0 + n1 * 7.5);
+      const crack = smoothstep(0.68, 0.85, n2);
+      const h = clamp(n1 * 0.62 + strata * 0.25 + n2 * 0.13 - crack * 0.22, 0, 1);
+
+      let r = lerp(34, 72, h);
+      let g = lerp(38, 76, h);
+      let b = lerp(44, 84, h);
+
+      // Subtle iron/ochre mineral tint
+      const mineral = smoothstep(0.55, 0.82, n1);
+      r = lerp(r, r + 10, mineral * 0.45);
+      g = lerp(g, g + 6, mineral * 0.35);
+
+      let rough = lerp(0.86, 0.52, crack * 0.5 + (1 - h) * 0.3);
+      if (mossy) {
+        const mossMask = smoothstep(0.54, 0.74, fbm2(u * 7.5 + 3.1, v * 7.5 + 8.3, 4)) * smoothstep(0.05, 0.45, n1);
+        r = lerp(r, 42 + rng() * 8, mossMask * 0.82);
+        g = lerp(g, 64 + rng() * 14, mossMask * 0.85);
+        b = lerp(b, 32 + rng() * 8, mossMask * 0.75);
+        rough = lerp(rough, 0.94, mossMask);
+      }
+
+      const idx = (y * size + x) * 4;
+      imgC.data[idx] = clamp(r, 0, 255);
+      imgC.data[idx + 1] = clamp(g, 0, 255);
+      imgC.data[idx + 2] = clamp(b, 0, 255);
+      imgC.data[idx + 3] = 255;
+
+      const bv = Math.floor(h * 255);
+      imgB.data[idx] = imgB.data[idx + 1] = imgB.data[idx + 2] = bv;
+      imgB.data[idx + 3] = 255;
+
+      const rv = Math.floor(clamp(rough, 0.12, 1.0) * 255);
+      imgR.data[idx] = imgR.data[idx + 1] = imgR.data[idx + 2] = rv;
+      imgR.data[idx + 3] = 255;
+    }
+  }
+  colC.ctx.putImageData(imgC, 0, 0);
+  bumpC.ctx.putImageData(imgB, 0, 0);
+  roughC.ctx.putImageData(imgR, 0, 0);
+
+  const map = new THREE.CanvasTexture(colC.c);
+  const bumpMap = new THREE.CanvasTexture(bumpC.c);
+  const roughnessMap = new THREE.CanvasTexture(roughC.c);
+  [map, bumpMap, roughnessMap].forEach((tex) => {
+    tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
+    tex.anisotropy = 4;
+  });
+  map.colorSpace = THREE.SRGBColorSpace;
+  return { map, bumpMap, roughnessMap };
+}
+
+function makeBarkTextures() {
+  const w = 256, h = 512;
+  const col = makeCanvas(w, h);
+  const bmp = makeCanvas(w, h);
+  const ic = col.ctx.createImageData(w, h);
+  const ib = bmp.ctx.createImageData(w, h);
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const u = x / w, v = y / h;
+      const sx = Math.cos(u * Math.PI * 2) * 2.0 + 3.0;
+      const sy = Math.sin(u * Math.PI * 2) * 2.0 + 3.0;
+      const ridge = fbm2(sx * 4.5, v * 10.0 + sy * 0.4, 4);
+      const fine = fbm2(u * 26, v * 62, 3);
+      const hgt = clamp(ridge * 0.72 + fine * 0.28, 0, 1);
+      const lichen = smoothstep(0.66, 0.80, fbm2(sx * 2.0 + 5.0, v * 6.5, 4));
+      let r = lerp(38, 72, hgt), g = lerp(30, 56, hgt), b = lerp(26, 48, hgt);
+      r = lerp(r, 82, lichen * 0.45);
+      g = lerp(g, 92, lichen * 0.48);
+      b = lerp(b, 70, lichen * 0.35);
+      const i = (y * w + x) * 4;
+      ic.data[i] = r; ic.data[i + 1] = g; ic.data[i + 2] = b; ic.data[i + 3] = 255;
+      const bv = Math.floor(hgt * 255);
+      ib.data[i] = ib.data[i + 1] = ib.data[i + 2] = bv; ib.data[i + 3] = 255;
+    }
+  }
+  col.ctx.putImageData(ic, 0, 0);
+  bmp.ctx.putImageData(ib, 0, 0);
+  const map = new THREE.CanvasTexture(col.c);
+  const bumpMap = new THREE.CanvasTexture(bmp.c);
+  map.wrapS = map.wrapT = bumpMap.wrapS = bumpMap.wrapT = THREE.RepeatWrapping;
+  map.colorSpace = THREE.SRGBColorSpace;
+  return { map, bumpMap };
+}
+
+function makeMapleLeafTexture(isHero = false) {
+  const s = 256;
+  const { c, ctx } = makeCanvas(s, s);
+  ctx.clearRect(0, 0, s, s);
+  ctx.save();
+  ctx.translate(s * 0.5, s * 0.62);
+
+  // Build crisp 7-lobed Japanese maple (Momiji) silhouette
+  const lobes = [
+    { ang: -2.25, len: 42, wid: 14 },
+    { ang: -1.62, len: 74, wid: 19 },
+    { ang: -0.82, len: 98, wid: 24 },
+    { ang: 0.0,   len: 122, wid: 26 },
+    { ang: 0.82,  len: 98, wid: 24 },
+    { ang: 1.62,  len: 74, wid: 19 },
+    { ang: 2.25,  len: 42, wid: 14 }
+  ];
+
+  const drawPath = () => {
+    ctx.beginPath();
+    ctx.moveTo(0, 14);
+    for (let i = 0; i < lobes.length; i++) {
+      const L = lobes[i];
+      const sinA = Math.sin(L.ang), cosA = -Math.cos(L.ang);
+      const px = sinA * L.len;
+      const py = cosA * L.len;
+      const nx = -cosA, ny = sinA;
+      // Smooth jagged lobe entry & tip
+      ctx.quadraticCurveTo(sinA * L.len * 0.45 - nx * L.wid, cosA * L.len * 0.45 - ny * L.wid, px, py);
+      ctx.quadraticCurveTo(sinA * L.len * 0.45 + nx * L.wid, cosA * L.len * 0.45 + ny * L.wid, 0, 12);
+    }
+    ctx.closePath();
+  };
+
+  // Fill with luminous autumn crimson-gold gradient
+  const grad = ctx.createRadialGradient(0, -10, 8, 0, -25, 118);
+  if (isHero) {
+    grad.addColorStop(0.0, '#ff8f32');
+    grad.addColorStop(0.32, '#e33b1d');
+    grad.addColorStop(0.75, '#b8171c');
+    grad.addColorStop(1.0, '#780b12');
+  } else {
+    grad.addColorStop(0.0, '#f2e0c8');
+    grad.addColorStop(0.45, '#e8a28c');
+    grad.addColorStop(1.0, '#c26d5c');
+  }
+  drawPath();
+  ctx.fillStyle = grad;
+  ctx.fill();
+
+  // Subtle rim edge highlight for backlit translucency
+  ctx.strokeStyle = isHero ? 'rgba(255,190,85,0.68)' : 'rgba(255,220,180,0.45)';
+  ctx.lineWidth = 2.5;
+  ctx.stroke();
+
+  // Radiating fine veins
+  ctx.strokeStyle = isHero ? 'rgba(110,12,10,0.65)' : 'rgba(100,45,35,0.45)';
+  ctx.lineWidth = 2.2;
+  for (const L of lobes) {
+    ctx.beginPath();
+    ctx.moveTo(0, 6);
+    ctx.lineTo(Math.sin(L.ang) * (L.len * 0.88), -Math.cos(L.ang) * (L.len * 0.88));
+    ctx.stroke();
+  }
+
+  // Stem (petiole)
+  ctx.strokeStyle = '#5a1e16';
+  ctx.lineWidth = 4.2;
+  ctx.beginPath();
+  ctx.moveTo(0, 10);
+  ctx.quadraticCurveTo(4, 34, -3, 56);
+  ctx.stroke();
+
+  ctx.restore();
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.anisotropy = 4;
+  return tex;
+}
+
+function makeFabricTexture() {
+  const s = 256;
+  const { c, ctx } = makeCanvas(s, s);
+  ctx.fillStyle = '#1e283a';
+  ctx.fillRect(0, 0, s, s);
+  // Subtle woven linen silk cross-hatch
+  ctx.fillStyle = 'rgba(255,255,255,0.032)';
+  for (let i = 0; i < s; i += 2) {
+    ctx.fillRect(i, 0, 1, s);
+    ctx.fillRect(0, i, s, 1);
+  }
+  // Subtle traditional wave motif (seigaiha-inspired geometric)
+  ctx.strokeStyle = 'rgba(140,165,205,0.06)';
+  ctx.lineWidth = 1.2;
+  for (let y = 0; y <= s + 32; y += 32) {
+    for (let x = 0; x <= s + 32; x += 64) {
+      const ox = (y / 32) % 2 === 0 ? 0 : 32;
+      for (let r = 8; r <= 28; r += 7) {
+        ctx.beginPath();
+        ctx.arc(x + ox, y, r, Math.PI, 0);
+        ctx.stroke();
+      }
+    }
+  }
+  const tex = new THREE.CanvasTexture(c);
+  tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
+  tex.repeat.set(3, 3);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}
+
+function makeSoftMistTexture() {
+  const s = 256;
+  const { c, ctx } = makeCanvas(s, s);
+  const img = ctx.createImageData(s, s);
+  for (let y = 0; y < s; y++) {
+    for (let x = 0; x < s; x++) {
+      const dx = (x / s - 0.5) * 2.0;
+      const dy = (y / s - 0.5) * 2.0;
+      const d = Math.sqrt(dx * dx + dy * dy);
+      const radial = Math.pow(clamp(1.0 - d, 0, 1), 2.1);
+      const n = fbm2(x * 0.022 + 1.3, y * 0.022 + 4.7, 4);
+      const a = clamp(radial * (0.55 + n * 0.65), 0, 1);
+      const idx = (y * s + x) * 4;
+      img.data[idx] = 255;
+      img.data[idx + 1] = 255;
+      img.data[idx + 2] = 255;
+      img.data[idx + 3] = Math.floor(a * 255);
+    }
+  }
+  ctx.putImageData(img, 0, 0);
+  const tex = new THREE.CanvasTexture(c);
+  return tex;
+}
+
+function makeSmokeRibbonTexture() {
+  const w = 128, h = 256;
+  const { c, ctx } = makeCanvas(w, h);
+  const g = ctx.createLinearGradient(0, h, 0, 0);
+  g.addColorStop(0.0, 'rgba(220,232,248,0.0)');
+  g.addColorStop(0.18, 'rgba(220,232,248,0.34)');
+  g.addColorStop(0.65, 'rgba(210,224,244,0.16)');
+  g.addColorStop(1.0, 'rgba(200,218,240,0.0)');
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, w, h);
+  ctx.globalCompositeOperation = 'destination-in';
+  const gx = ctx.createLinearGradient(0, 0, w, 0);
+  gx.addColorStop(0.0, 'rgba(0,0,0,0)');
+  gx.addColorStop(0.5, 'rgba(0,0,0,1)');
+  gx.addColorStop(1.0, 'rgba(0,0,0,0)');
+  ctx.fillStyle = gx;
+  ctx.fillRect(0, 0, w, h);
+  return new THREE.CanvasTexture(c);
+}
+
+const rockTex = makeRockTextures(17, true);
+const darkWetRockTex = makeRockTextures(41, false);
+const barkTex = makeBarkTextures();
+const leafTex = makeMapleLeafTexture(false);
+const heroLeafTex = makeMapleLeafTexture(true);
+const fabricTex = makeFabricTexture();
+const mistTex = makeSoftMistTexture();
+const smokeTex = makeSmokeRibbonTexture();
+
+// ============================================================
+// SKY DOME & PROCEDURAL PMREM ENVIRONMENT
+// ============================================================
+const skyUniforms = {
+  uTime: { value: 0 },
+  uDawnBurst: { value: 0 },
+  uSunDir: { value: new THREE.Vector3(0.0, 0.24, -0.97).normalize() }
+};
+
+const skyMat = new THREE.ShaderMaterial({
+  side: THREE.BackSide,
+  depthWrite: false,
+  uniforms: skyUniforms,
+  vertexShader: /* glsl */`
+    varying vec3 vWorldDir;
+    void main() {
+      vec4 wp = modelMatrix * vec4(position, 1.0);
+      vWorldDir = normalize(position);
+      gl_Position = projectionMatrix * viewMatrix * wp;
+    }
+  `,
+  fragmentShader: /* glsl */`
+    uniform float uTime;
+    uniform float uDawnBurst;
+    uniform vec3 uSunDir;
+    varying vec3 vWorldDir;
+
+    float hash(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
+    float vnoise(vec2 p) {
+      vec2 i = floor(p), f = fract(p);
+      vec2 u = f * f * (3.0 - 2.0 * f);
+      return mix(mix(hash(i), hash(i + vec2(1, 0)), u.x),
+                 mix(hash(i + vec2(0, 1)), hash(i + vec2(1, 1)), u.x), u.y);
+    }
+    float fbm(vec2 p) {
+      float v = 0.0, a = 0.5;
+      for (int i = 0; i < 4; i++) { v += a * vnoise(p); p *= 2.03; a *= 0.5; }
+      return v;
+    }
+
+    void main() {
+      vec3 d = normalize(vWorldDir);
+      float h = clamp(d.y * 0.5 + 0.5, 0.0, 1.0);
+      float elev = clamp(d.y, 0.0, 1.0);
+
+      // Cool blue-hour dawn blending toward golden awakening
+      vec3 zenithCol = mix(vec3(0.035, 0.065, 0.145), vec3(0.065, 0.125, 0.245), uDawnBurst * 0.7);
+      vec3 midCol    = mix(vec3(0.115, 0.185, 0.305), vec3(0.29, 0.27, 0.38), uDawnBurst * 0.65);
+      vec3 horCol    = mix(vec3(0.36, 0.31, 0.36), vec3(0.95, 0.62, 0.36), uDawnBurst * 0.8);
+
+      vec3 col = mix(horCol, midCol, smoothstep(0.0, 0.28, elev));
+      col = mix(col, zenithCol, smoothstep(0.20, 0.82, elev));
+
+      // Directional dawn sun glow behind the waterfall canyon
+      float sunCos = max(dot(d, normalize(uSunDir)), 0.0);
+      float sunHalo = pow(sunCos, 6.0) * (0.45 + uDawnBurst * 0.85);
+      float sunCore = pow(sunCos, 90.0) * (0.65 + uDawnBurst * 1.9);
+      float sunDisk = smoothstep(0.9968, 0.9990, sunCos) * (0.8 + uDawnBurst * 2.2);
+      col += vec3(1.0, 0.66, 0.35) * sunHalo * 0.52;
+      col += vec3(1.0, 0.82, 0.52) * sunCore * 1.15;
+      col += vec3(1.0, 0.94, 0.78) * sunDisk * 2.4;
+
+      // Subtle high dawn clouds
+      if (d.y > 0.02) {
+        vec2 cloudUV = d.xz / (d.y + 0.16) * 1.35 + vec2(uTime * 0.008, 0.0);
+        float c = fbm(cloudUV * 1.8);
+        float cloudMask = smoothstep(0.42, 0.78, c) * smoothstep(0.02, 0.22, d.y) * (1.0 - smoothstep(0.65, 0.98, d.y));
+        vec3 cloudBase = mix(vec3(0.16, 0.22, 0.32), vec3(0.55, 0.42, 0.38), uDawnBurst * 0.55);
+        vec3 cloudLit = mix(vec3(0.75, 0.54, 0.44), vec3(1.0, 0.80, 0.52), uDawnBurst);
+        float rim = pow(sunCos, 3.0);
+        col = mix(col, mix(cloudBase, cloudLit, rim * 0.85), cloudMask * 0.52);
+      }
+
+      // Faint stars near dark zenith before dawn burst
+      float starFade = (1.0 - uDawnBurst) * smoothstep(0.28, 0.82, elev);
+      if (starFade > 0.01) {
+        vec2 sp = floor(d.xz / max(d.y, 0.15) * 160.0);
+        float sh = hash(sp);
+        if (sh > 0.9968) {
+          float tw = 0.65 + 0.35 * sin(uTime * 2.2 + sh * 900.0);
+          col += vec3(0.78, 0.86, 1.0) * tw * starFade * 0.65;
+        }
+      }
+
+      gl_FragColor = vec4(col, 1.0);
+    }
+  `
+});
+
+const skyMesh = new THREE.Mesh(new THREE.SphereGeometry(125, 48, 32), skyMat);
+scene.add(skyMesh);
+
+// Build procedural PMREM environment for crisp wet rock/water/silk reflections
+{
+  const pmrem = new THREE.PMREMGenerator(renderer);
+  const envScene = new THREE.Scene();
+  const envSky = new THREE.Mesh(
+    new THREE.SphereGeometry(20, 24, 16),
+    new THREE.MeshBasicMaterial({ color: '#405a7d', side: THREE.BackSide })
+  );
+  envScene.add(envSky);
+  const warmBounce = new THREE.Mesh(
+    new THREE.SphereGeometry(4, 16, 12),
+    new THREE.MeshBasicMaterial({ color: '#ffbb77' })
+  );
+  warmBounce.position.set(0, 4, -14);
+  envScene.add(warmBounce);
+  const skyTop = new THREE.Mesh(
+    new THREE.SphereGeometry(8, 16, 12),
+    new THREE.MeshBasicMaterial({ color: '#7ea2cf' })
+  );
+  skyTop.position.set(0, 14, 2);
+  envScene.add(skyTop);
+  const envRT = pmrem.fromScene(envScene, 0.04);
+  scene.environment = envRT.texture;
+  scene.environmentIntensity = 0.55;
+  pmrem.dispose();
+}
+
+// ============================================================
+// LIGHTING
+// ============================================================
+const hemiLight = new THREE.HemisphereLight('#7a9ec9', '#1d2822', 0.85);
+scene.add(hemiLight);
+
+// Primary golden dawn key / rim sun piercing down behind the waterfall
+const sunLight = new THREE.DirectionalLight('#ffbe7d', 2.6);
+sunLight.position.set(2.5, 19.5, -28.0);
+sunLight.castShadow = true;
+sunLight.shadow.mapSize.set(2048, 2048);
+sunLight.shadow.camera.left = -16;
+sunLight.shadow.camera.right = 16;
+sunLight.shadow.camera.top = 18;
+sunLight.shadow.camera.bottom = -12;
+sunLight.shadow.camera.near = 2;
+sunLight.shadow.camera.far = 58;
+sunLight.shadow.bias = -0.0005;
+sunLight.shadow.normalBias = 0.03;
+scene.add(sunLight);
+
+// Soft cool front-fill sky bounce so Master's face & robes retain rich detail
+const fillLight = new THREE.DirectionalLight('#8ab0e0', 0.72);
+fillLight.position.set(-7.0, 8.5, 14.0);
+scene.add(fillLight);
+
+// Rim light from right maple side for crisp golden autumn leaf sheen
+const rimLight = new THREE.DirectionalLight('#f2aa6b', 0.65);
+rimLight.position.set(14.0, 7.0, 6.0);
+scene.add(rimLight);
+
+// Sanctuary warm glow hidden behind the parting waterfall!
+const sanctuaryLight = new THREE.PointLight('#ffbd66', 0.0, 42, 1.35);
+sanctuaryLight.position.set(0.0, 7.8, -19.2);
+scene.add(sanctuaryLight);
+
+// Lantern warm flickering amber point light
+const lanternLight = new THREE.PointLight('#ff9a3c', 3.4, 15, 1.7);
+lanternLight.position.set(-4.8, 2.75, 1.2);
+lanternLight.castShadow = false;
+scene.add(lanternLight);
+
+// Subtle luminous ki water bounce below the Master during awakening
+const kiLight = new THREE.PointLight('#ffcf7a', 0.0, 14, 1.6);
+kiLight.position.set(0.0, 1.65, -3.2);
+scene.add(kiLight);
+
+// ============================================================
+// GORGE CLIFFS, BOULDERS & HIDDEN SANCTUARY
+// ============================================================
+const cliffMat = new THREE.MeshStandardMaterial({
+  map: rockTex.map,
+  bumpMap: rockTex.bumpMap,
+  bumpScale: 0.42,
+  roughnessMap: rockTex.roughnessMap,
+  roughness: 0.85,
+  metalness: 0.05
+});
+
+const wetBoulderMat = new THREE.MeshStandardMaterial({
+  map: darkWetRockTex.map,
+  bumpMap: darkWetRockTex.bumpMap,
+  bumpScale: 0.25,
+  roughnessMap: darkWetRockTex.roughnessMap,
+  roughness: 0.28,
+  metalness: 0.14
+});
+
+const mossyBoulderMat = new THREE.MeshStandardMaterial({
+  map: rockTex.map,
+  bumpMap: rockTex.bumpMap,
+  bumpScale: 0.28,
+  roughnessMap: rockTex.roughnessMap,
+  roughness: 0.62,
+  metalness: 0.08
+});
+
+function createDisplacedBoulder(radius, sx, sy, sz, seed, mat, flatTop = false) {
+  const geo = new THREE.IcosahedronGeometry(radius, 3);
+  const pos = geo.attributes.position;
+  for (let i = 0; i < pos.count; i++) {
+    let x = pos.getX(i), y = pos.getY(i), z = pos.getZ(i);
+    const len = Math.sqrt(x * x + y * y + z * z) || 1;
+    const nx = x / len, ny = y / len, nz = z / len;
+    const n = fbm2(nx * 2.2 + seed * 1.7, nz * 2.2 + ny * 1.9 + seed * 0.9, 4);
+    const disp = 0.78 + n * 0.42;
+    x *= disp * sx;
+    y *= disp * sy;
+    z *= disp * sz;
+    if (flatTop && y > radius * sy * 0.34) {
+      y = lerp(y, radius * sy * 0.36, 0.82);
+    }
+    pos.setXYZ(i, x, y, z);
+  }
+  geo.computeVertexNormals();
+  const mesh = new THREE.Mesh(geo, mat);
+  mesh.castShadow = true;
+  mesh.receiveShadow = true;
+  return mesh;
+}
+
+const envGroup = new THREE.Group();
+scene.add(envGroup);
+
+// Build majestic curved gorge amphitheater framing the waterfall without closing the center behind it
+function buildCliffWall(x, y, z, w, h, d, seed, rotY = 0) {
+  const geo = new THREE.BoxGeometry(w, h, d, 18, 22, 10);
+  const pos = geo.attributes.position;
+  for (let i = 0; i < pos.count; i++) {
+    let vx = pos.getX(i), vy = pos.getY(i), vz = pos.getZ(i);
+    const n1 = fbm2((vx + seed * 3) * 0.14, (vy + seed) * 0.18, 4);
+    const n2 = fbm2((vz + seed) * 0.25, vy * 0.42, 3);
+    const ledge = Math.sin(vy * 0.85 + n1 * 2.4) * 0.45;
+    vx += (n1 - 0.5) * 2.4;
+    vz += (n2 - 0.5) * 2.6 + ledge;
+    // Slightly widen base for natural geological stability
+    const baseExpand = smoothstep(h * 0.3, -h * 0.5, vy) * 1.9;
+    vx *= 1.0 + baseExpand * 0.06;
+    vz *= 1.0 + baseExpand * 0.08;
+    pos.setXYZ(i, vx, vy, vz);
+  }
+  geo.computeVertexNormals();
+  const m = new THREE.Mesh(geo, cliffMat);
+  m.position.set(x, y, z);
+  m.rotation.y = rotY;
+  m.castShadow = true;
+  m.receiveShadow = true;
+  envGroup.add(m);
+  return m;
+}
+
+// Left & Right main canyon cliffs bracketing the waterfall
+buildCliffWall(-13.8, 11.8, -16.2, 16.8, 28.0, 12.5, 3, 0.22);
+buildCliffWall(13.8, 11.8, -16.2, 16.8, 28.0, 12.5, 9, -0.22);
+buildCliffWall(-20.5, 9.2, -5.5, 13.5, 22.0, 22.0, 15, 0.52);
+buildCliffWall(20.5, 9.2, -5.5, 13.5, 22.0, 22.0, 21, -0.52);
+buildCliffWall(-23.5, 6.2, 10.5, 14.0, 16.0, 18.0, 27, 0.78);
+buildCliffWall(23.5, 6.2, 10.5, 14.0, 16.0, 18.0, 33, -0.78);
+
+// Waterfall lip ledge (overhang at crest)
+const lipLedgeL = createDisplacedBoulder(5.5, 1.35, 0.55, 1.0, 41, mossyBoulderMat, true);
+lipLedgeL.position.set(-8.0, 21.8, -16.8);
+envGroup.add(lipLedgeL);
+const lipLedgeR = createDisplacedBoulder(5.5, 1.35, 0.55, 1.0, 47, mossyBoulderMat, true);
+lipLedgeR.position.set(8.0, 21.8, -16.8);
+envGroup.add(lipLedgeR);
+
+// Dark rear canyon stone wall framing the hidden sanctuary cavern around the Torii!
+buildCliffWall(-10.2, 10.0, -25.8, 12.0, 24.0, 9.0, 51, 0.08);
+buildCliffWall(10.2, 10.0, -25.8, 12.0, 24.0, 9.0, 57, -0.08);
+
+// Upper canyon rim behind waterfall to hide sky seam cleanly below crest
+const rearShelf = createDisplacedBoulder(9.0, 1.8, 0.52, 1.05, 63, wetBoulderMat, true);
+rearShelf.position.set(0.0, -0.95, -20.4);
+envGroup.add(rearShelf);
+
+// Master's heroic flat-topped wet black boulder!
+const masterBoulder = createDisplacedBoulder(2.15, 1.02, 0.72, 0.96, 77, wetBoulderMat, true);
+masterBoulder.scale.set(1.0, 1.0, 1.0);
+masterBoulder.position.set(0.0, 0.06, -3.2);
+// Shift cleanly so top sits right around y = 0.72
+{
+  const box = new THREE.Box3().setFromObject(masterBoulder);
+  masterBoulder.position.y += 0.72 - box.max.y;
+}
+envGroup.add(masterBoulder);
+
+// Foreground mossy rock for the white heron/egret
+const heronRock = createDisplacedBoulder(1.45, 1.05, 0.62, 0.88, 88, mossyBoulderMat, true);
+heronRock.position.set(-3.4, 0.14, 4.8);
+{
+  const box = new THREE.Box3().setFromObject(heronRock);
+  heronRock.position.y += 0.65 - box.max.y;
+}
+envGroup.add(heronRock);
+
+// Decorative mossy river boulders along both banks & base of cliffs
+const rockSpots = [
+  [-6.2, -0.25, -13.2, 2.2, 1.15, 1.8], [-8.8, -0.1, -9.8, 2.8, 1.45, 2.3],
+  [-6.6, -0.45, -6.2, 1.65, 0.82, 1.45], [-9.2, 0.35, -1.8, 3.0, 1.5, 2.5],
+  [-5.2, -0.12, 1.2, 1.85, 0.85, 1.7], [-8.2, 0.05, 5.5, 2.6, 1.25, 2.2],
+  [6.3, -0.2, -13.0, 2.3, 1.2, 1.9], [9.1, -0.05, -9.4, 2.7, 1.4, 2.1],
+  [7.0, -0.35, -5.8, 1.85, 0.92, 1.55], [9.8, 0.2, -1.2, 2.9, 1.65, 2.3],
+  [6.8, 0.1, 3.6, 2.35, 1.1, 1.95], [10.4, 0.3, 7.6, 3.2, 1.55, 2.4],
+  [-3.8, -0.48, -11.5, 1.15, 0.65, 1.0], [4.1, -0.5, -11.0, 1.3, 0.62, 1.1],
+  [4.8, -0.52, -7.8, 0.95, 0.55, 0.9], [-4.6, -0.52, -8.2, 1.05, 0.52, 0.95]
+];
+rockSpots.forEach(([x, y, z, sx, sy, sz], i) => {
+  const b = createDisplacedBoulder(1.0, sx, sy, sz, 100 + i * 7, i % 2 === 0 ? wetBoulderMat : mossyBoulderMat, i % 3 === 0);
+  b.position.set(x, y, z);
+  b.rotation.y = i * 1.17;
+  envGroup.add(b);
+});
+
+// Hidden Ancient Sanctuary Torii Gate behind the Waterfall!
+const toriiGroup = new THREE.Group();
+toriiGroup.position.set(0.0, 0.35, -20.2);
+const vermilionMat = new THREE.MeshStandardMaterial({
+  color: '#8f251b',
+  roughness: 0.48,
+  metalness: 0.12
+});
+const toriiDarkMat = new THREE.MeshStandardMaterial({
+  color: '#1b1d21',
+  roughness: 0.42,
+  metalness: 0.18
+});
+const toriiGoldMat = new THREE.MeshStandardMaterial({
+  color: '#d9a44a',
+  roughness: 0.32,
+  metalness: 0.72
+});
+
+// Twin slightly angled pillars (hashira)
+for (const side of [-1, 1]) {
+  const plinth = new THREE.Mesh(new THREE.CylinderGeometry(0.68, 0.82, 1.1, 14), toriiDarkMat);
+  plinth.position.set(side * 3.45, 0.45, 0);
+  toriiGroup.add(plinth);
+  const pillar = new THREE.Mesh(new THREE.CylinderGeometry(0.42, 0.52, 8.8, 16), vermilionMat);
+  pillar.position.set(side * 3.35, 4.9, 0);
+  pillar.rotation.z = side * 0.032;
+  pillar.castShadow = true;
+  toriiGroup.add(pillar);
+}
+// Lower tie beam (nuki)
+const nuki = new THREE.Mesh(new THREE.BoxGeometry(9.8, 0.58, 0.38), vermilionMat);
+nuki.position.set(0, 7.25, 0);
+toriiGroup.add(nuki);
+// Gently upturned curved upper lintel (kasagi + shimaki)
+const kasagiCurve = new THREE.CatmullRomCurve3([
+  new THREE.Vector3(-5.9, 9.85, 0),
+  new THREE.Vector3(-2.8, 9.25, 0),
+  new THREE.Vector3(0.0, 9.10, 0),
+  new THREE.Vector3(2.8, 9.25, 0),
+  new THREE.Vector3(5.9, 9.85, 0)
+]);
+const shimaki = new THREE.Mesh(new THREE.TubeGeometry(kasagiCurve, 32, 0.42, 10, false), vermilionMat);
+shimaki.scale.set(1, 0.88, 1.35);
+toriiGroup.add(shimaki);
+const kasagiCap = new THREE.Mesh(new THREE.TubeGeometry(kasagiCurve, 32, 0.45, 10, false), toriiDarkMat);
+kasagiCap.position.y = 0.42;
+kasagiCap.scale.set(1.03, 0.62, 1.48);
+toriiGroup.add(kasagiCap);
+// Center plaque (gakuzuka)
+const plaque = new THREE.Mesh(new THREE.BoxGeometry(0.95, 1.55, 0.32), toriiDarkMat);
+plaque.position.set(0, 8.15, 0.12);
+toriiGroup.add(plaque);
+const plaqueTrim = new THREE.Mesh(new THREE.BoxGeometry(0.72, 1.25, 0.36), toriiGoldMat);
+plaqueTrim.position.set(0, 8.15, 0.14);
+toriiGroup.add(plaqueTrim);
+envGroup.add(toriiGroup);
+
+// Radiant Dawn Sun Disc Orb nestled directly behind the Torii archway
+const sanctuarySunMat = new THREE.ShaderMaterial({
+  transparent: true,
+  depthWrite: false,
+  blending: THREE.AdditiveBlending,
+  uniforms: {
+    uBurst: { value: 0.0 }
+  },
+  vertexShader: /* glsl */`
+    varying vec2 vUv;
+    void main() {
+      vUv = uv;
+      gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+    }
+  `,
+  fragmentShader: /* glsl */`
+    uniform float uBurst;
+    varying vec2 vUv;
+    void main() {
+      float d = length(vUv - 0.5) * 2.0;
+      float core = exp(-d * d * 7.5);
+      float halo = exp(-d * d * 2.1);
+      vec3 col = vec3(1.0, 0.84, 0.52) * core * (0.25 + uBurst * 2.2)
+               + vec3(1.0, 0.58, 0.24) * halo * (0.12 + uBurst * 1.15);
+      gl_FragColor = vec4(col, clamp(halo * uBurst * 0.95, 0.0, 1.0));
+    }
+  `
+});
+const sanctuarySun = new THREE.Mesh(new THREE.PlaneGeometry(34, 34), sanctuarySunMat);
+sanctuarySun.position.set(0, 7.6, -24.5);
+scene.add(sanctuarySun);
+
+// ============================================================
+// TRADITIONAL STONE LANTERN (TŌRŌ)
+// ============================================================
+const lanternGroup = new THREE.Group();
+lanternGroup.position.set(-4.8, 0.52, 1.2);
+const graniteMat = new THREE.MeshStandardMaterial({
+  map: rockTex.map,
+  bumpMap: rockTex.bumpMap,
+  bumpScale: 0.08,
+  roughness: 0.84,
+  color: '#9aa0a6'
+});
+// Layered carved granite parts
+const lBase = new THREE.Mesh(new THREE.CylinderGeometry(0.68, 0.82, 0.34, 6), graniteMat);
+lBase.position.y = 0.17;
+lanternGroup.add(lBase);
+const lPedestal = new THREE.Mesh(new THREE.CylinderGeometry(0.28, 0.38, 1.15, 12), graniteMat);
+lPedestal.position.y = 0.90;
+lanternGroup.add(lPedestal);
+const lMid = new THREE.Mesh(new THREE.CylinderGeometry(0.58, 0.36, 0.24, 6), graniteMat);
+lMid.position.y = 1.56;
+lanternGroup.add(lMid);
+// Firebox pillars & warm glowing paper core
+const lanternCoreMat = new THREE.MeshStandardMaterial({
+  color: '#ffd088',
+  emissive: '#ff9630',
+  emissiveIntensity: 3.1,
+  roughness: 0.4
+});
+const lCore = new THREE.Mesh(new THREE.CylinderGeometry(0.26, 0.26, 0.52, 6), lanternCoreMat);
+lCore.position.y = 1.94;
+lanternGroup.add(lCore);
+for (let i = 0; i < 6; i++) {
+  const a = (i / 6) * Math.PI * 2;
+  const post = new THREE.Mesh(new THREE.BoxGeometry(0.08, 0.56, 0.08), graniteMat);
+  post.position.set(Math.cos(a) * 0.36, 1.94, Math.sin(a) * 0.36);
+  lanternGroup.add(post);
+}
+// Curved hexagonal pagoda roof
+const lRoof = new THREE.Mesh(new THREE.ConeGeometry(0.95, 0.48, 6), graniteMat);
+lRoof.position.y = 2.44;
+lanternGroup.add(lRoof);
+const lFinial = new THREE.Mesh(new THREE.SphereGeometry(0.14, 12, 10), graniteMat);
+lFinial.scale.set(1, 1.35, 1);
+lFinial.position.y = 2.74;
+lanternGroup.add(lFinial);
+lanternGroup.traverse((o) => { if (o.isMesh) { o.castShadow = true; o.receiveShadow = true; } });
+scene.add(lanternGroup);
+
+// ============================================================
+// INCENSE BURNER (KŌRO) & RISING SMOKE RIBBON
+// ============================================================
+const koroMat = new THREE.MeshStandardMaterial({ color: '#2b2826', roughness: 0.38, metalness: 0.55 });
+const koro = new THREE.Mesh(new THREE.CylinderGeometry(0.14, 0.10, 0.14, 14), koroMat);
+koro.position.set(-0.85, 0.79, -2.55);
+koro.castShadow = true;
+scene.add(koro);
+const koroEmber = new THREE.Mesh(
+  new THREE.SphereGeometry(0.032, 8, 8),
+  new THREE.MeshBasicMaterial({ color: '#ff7b36' })
+);
+koroEmber.position.set(-0.85, 0.87, -2.55);
+scene.add(koroEmber);
+
+const smokeUniforms = { uTime: { value: 0 }, uFreeze: { value: 0 } };
+const smokeMat = new THREE.ShaderMaterial({
+  transparent: true,
+  depthWrite: false,
+  side: THREE.DoubleSide,
+  uniforms: smokeUniforms,
+  vertexShader: /* glsl */`
+    uniform float uTime;
+    uniform float uFreeze;
+    varying vec2 vUv;
+    void main() {
+      vUv = uv;
+      vec3 p = position;
+      float h = uv.y;
+      float swayT = uTime * mix(1.0, 0.08, uFreeze);
+      p.x += sin(h * 7.5 - swayT * 1.8) * h * 0.22;
+      p.z += cos(h * 6.0 - swayT * 1.3) * h * 0.15;
+      p.x *= 1.0 + h * 1.8;
+      gl_Position = projectionMatrix * modelViewMatrix * vec4(p, 1.0);
+    }
+  `,
+  fragmentShader: /* glsl */`
+    varying vec2 vUv;
+    uniform sampler2D uTex;
+    void main() {
+      vec4 t = texture2D(uTex, vUv);
+      gl_FragColor = vec4(vec3(0.76, 0.84, 0.94), t.a * 0.52);
+    }
+  `
+});
+smokeMat.uniforms.uTex = { value: smokeTex };
+const smokePlane = new THREE.Mesh(new THREE.PlaneGeometry(0.24, 2.25, 1, 24), smokeMat);
+smokePlane.position.set(-0.85, 2.0, -2.55);
+scene.add(smokePlane);
+
+// ============================================================
+// OVERHANGING AUTUMN JAPANESE MAPLE TREES & BAMBOO
+// ============================================================
+const barkMat = new THREE.MeshStandardMaterial({
+  map: barkTex.map,
+  bumpMap: barkTex.bumpMap,
+  bumpScale: 0.16,
+  roughness: 0.88
+});
+
+// Slightly curved 3D palmate maple leaf geometry for gorgeous specular variation
+function createCurvedLeafGeometry(scale = 1.0) {
+  const geo = new THREE.PlaneGeometry(scale, scale, 3, 3);
+  const pos = geo.attributes.position;
+  for (let i = 0; i < pos.count; i++) {
+    const x = pos.getX(i), y = pos.getY(i);
+    const cup = (x * x * 0.65 + y * y * 0.45) * 0.48;
+    const wave = Math.sin(x * 4.5) * 0.04;
+    pos.setZ(i, cup + wave);
+  }
+  geo.computeVertexNormals();
+  return geo;
+}
+
+function createTaperedBranch(points, rStart, rEnd, radialSegs = 8) {
+  const curve = new THREE.CatmullRomCurve3(points);
+  const tubularSegs = Math.max(10, points.length * 6);
+  const geo = new THREE.TubeGeometry(curve, tubularSegs, 1.0, radialSegs, false);
+  const pos = geo.attributes.position;
+  const center = new THREE.Vector3();
+  const v = new THREE.Vector3();
+  for (let i = 0; i <= tubularSegs; i++) {
+    const t = i / tubularSegs;
+    curve.getPointAt(t, center);
+    const r = lerp(rStart, rEnd, Math.pow(t, 0.85));
+    for (let j = 0; j <= radialSegs; j++) {
+      const idx = i * (radialSegs + 1) + j;
+      v.fromBufferAttribute(pos, idx).sub(center).multiplyScalar(r).add(center);
+      pos.setXYZ(idx, v.x, v.y, v.z);
+    }
+  }
+  geo.computeVertexNormals();
+  const m = new THREE.Mesh(geo, barkMat);
+  m.castShadow = true;
+  m.receiveShadow = true;
+  return { mesh: m, curve };
+}
+
+const canopyCenters = [];
+const treesGroup = new THREE.Group();
+scene.add(treesGroup);
+
+function buildMapleTree(root, mainPts, subBranches, seed) {
+  const rng = mulberry32(seed);
+  const shiftedMain = mainPts.map((p) => new THREE.Vector3(root.x + p[0], root.y + p[1], root.z + p[2]));
+  const { mesh: trunk, curve } = createTaperedBranch(shiftedMain, 0.42, 0.09, 10);
+  treesGroup.add(trunk);
+
+  for (const sb of subBranches) {
+    const anchor = curve.getPointAt(sb.at);
+    const bPts = [anchor.clone()];
+    for (const o of sb.pts) {
+      bPts.push(new THREE.Vector3(anchor.x + o[0], anchor.y + o[1], anchor.z + o[2]));
+    }
+    const { mesh: br, curve: bCurve } = createTaperedBranch(bPts, sb.r0, sb.r1, 7);
+    treesGroup.add(br);
+    const tip = bCurve.getPointAt(1.0);
+    canopyCenters.push({ pos: tip, rad: sb.canopyR || 1.85, count: sb.leaves || 115 });
+    const mid = bCurve.getPointAt(0.65);
+    canopyCenters.push({ pos: mid, rad: (sb.canopyR || 1.85) * 0.78, count: Math.floor((sb.leaves || 115) * 0.6) });
+
+    // Twigs
+    for (let k = 0; k < 2; k++) {
+      const ta = bCurve.getPointAt(0.45 + k * 0.3);
+      const tPts = [
+        ta.clone(),
+        ta.clone().add(new THREE.Vector3((rng() - 0.5) * 1.4, 0.45 + rng() * 0.4, (rng() - 0.5) * 1.4)),
+        ta.clone().add(new THREE.Vector3((rng() - 0.5) * 2.4, 0.6 + rng() * 0.6, (rng() - 0.5) * 2.1))
+      ];
+      const { mesh: tw, curve: tCurve } = createTaperedBranch(tPts, sb.r1 * 1.4, 0.025, 5);
+      treesGroup.add(tw);
+      canopyCenters.push({ pos: tCurve.getPointAt(1.0), rad: 1.35, count: 65 });
+    }
+  }
+}
+
+// 1. Hero overhanging right maple reaching directly above LEAF_IMPACT (2.35, ~4.9, -1.35)
+buildMapleTree(
+  new THREE.Vector3(8.2, 0.4, -0.5),
+  [[0, 0, 0], [-0.9, 2.3, -0.4], [-2.5, 4.1, -0.9], [-4.8, 4.85, -1.0], [-6.1, 4.65, -0.9]],
+  [
+    { at: 0.48, pts: [[-1.0, 1.3, 1.4], [-2.1, 2.0, 2.5]], r0: 0.14, r1: 0.04, canopyR: 1.9, leaves: 120 },
+    { at: 0.68, pts: [[-1.1, 1.5, -1.2], [-2.2, 2.3, -2.0]], r0: 0.13, r1: 0.038, canopyR: 2.0, leaves: 125 },
+    { at: 0.92, pts: [[-0.6, 0.6, 0.3], [-1.05, 0.9, 0.5]], r0: 0.08, r1: 0.025, canopyR: 1.35, leaves: 75 }
+  ],
+  101
+);
+
+// 2. Left bank maple curving gracefully behind lantern
+buildMapleTree(
+  new THREE.Vector3(-8.2, 0.35, -1.6),
+  [[0, 0, 0], [0.8, 2.6, 0.5], [2.4, 4.8, 0.9], [4.5, 5.7, 0.2]],
+  [
+    { at: 0.42, pts: [[1.2, 1.6, 1.8], [2.6, 2.3, 3.0]], r0: 0.15, r1: 0.042, canopyR: 2.1, leaves: 130 },
+    { at: 0.66, pts: [[0.8, 1.8, -1.4], [1.9, 2.5, -2.6]], r0: 0.13, r1: 0.038, canopyR: 2.0, leaves: 125 },
+    { at: 0.95, pts: [[0.8, 0.8, -0.3], [1.5, 1.2, -0.5]], r0: 0.08, r1: 0.028, canopyR: 1.6, leaves: 95 }
+  ],
+  202
+);
+
+// 3. Framing foreground right high canopy (adds stunning Shot 1 foreground parallax!)
+buildMapleTree(
+  new THREE.Vector3(10.5, 1.8, 10.6),
+  [[0, 0, 0], [-1.3, 3.0, -0.6], [-3.4, 6.2, -1.2], [-5.2, 7.6, -1.6]],
+  [
+    { at: 0.55, pts: [[-1.6, 1.8, 1.4], [-3.2, 2.6, 2.4]], r0: 0.15, r1: 0.04, canopyR: 2.2, leaves: 135 },
+    { at: 0.88, pts: [[-1.2, 1.4, -1.2], [-2.5, 1.8, -2.0]], r0: 0.12, r1: 0.032, canopyR: 2.1, leaves: 130 }
+  ],
+  303
+);
+
+// 4. Mid-distant gorge left cliff maple near waterfall
+buildMapleTree(
+  new THREE.Vector3(-8.8, 4.6, -11.4),
+  [[0, 0, 0], [1.2, 1.8, 0.4], [2.9, 3.0, 0.8]],
+  [
+    { at: 0.6, pts: [[1.2, 1.3, 1.0], [2.4, 1.8, 1.5]], r0: 0.12, r1: 0.035, canopyR: 2.0, leaves: 115 },
+    { at: 0.95, pts: [[1.1, 0.8, -0.4], [2.0, 1.1, -0.8]], r0: 0.08, r1: 0.025, canopyR: 1.7, leaves: 95 }
+  ],
+  404
+);
+
+// 5. Mid-distant gorge right cliff maple near waterfall
+buildMapleTree(
+  new THREE.Vector3(8.8, 5.2, -11.8),
+  [[0, 0, 0], [-1.2, 1.7, 0.5], [-2.8, 2.8, 0.9]],
+  [
+    { at: 0.6, pts: [[-1.1, 1.2, 1.1], [-2.2, 1.7, 1.7]], r0: 0.12, r1: 0.035, canopyR: 2.0, leaves: 115 },
+    { at: 0.95, pts: [[-1.0, 0.7, -0.3], [-1.8, 1.0, -0.7]], r0: 0.08, r1: 0.025, canopyR: 1.7, leaves: 95 }
+  ],
+  505
+);
+
+// Populate dense instanced foliage canopy with rich crimson-to-amber autumn palette!
+{
+  const totalLeaves = canopyCenters.reduce((s, c) => s + c.count, 0);
+  const foliageGeo = createCurvedLeafGeometry(0.46);
+  const foliageMat = new THREE.MeshStandardMaterial({
+    map: leafTex,
+    alphaTest: 0.44,
+    side: THREE.DoubleSide,
+    roughness: 0.52,
+    metalness: 0.02,
+    emissive: '#380904',
+    emissiveIntensity: 0.32
+  });
+  const foliageInst = new THREE.InstancedMesh(foliageGeo, foliageMat, totalLeaves);
+  foliageInst.castShadow = true;
+  foliageInst.receiveShadow = true;
+  const rng = mulberry32(991);
+  const palette = [
+    new THREE.Color('#a61614'),
+    new THREE.Color('#cf2b18'),
+    new THREE.Color('#e35119'),
+    new THREE.Color('#ec8722'),
+    new THREE.Color('#801015')
+  ];
+  const dummy = new THREE.Object3D();
+  let idx = 0;
+  for (const c of canopyCenters) {
+    for (let i = 0; i < c.count; i++) {
+      const a = rng() * Math.PI * 2;
+      const r = Math.pow(rng(), 0.62) * c.rad;
+      const h = (rng() - 0.36) * c.rad * 0.56;
+      dummy.position.set(c.pos.x + Math.cos(a) * r, c.pos.y + h, c.pos.z + Math.sin(a) * r);
+      dummy.rotation.set((rng() - 0.5) * 2.1, rng() * Math.PI * 2, (rng() - 0.5) * 2.1);
+      const sc = 0.72 + rng() * 0.85;
+      dummy.scale.setScalar(sc);
+      dummy.updateMatrix();
+      foliageInst.setMatrixAt(idx, dummy.matrix);
+      const col = palette[Math.floor(rng() * palette.length)].clone();
+      col.offsetHSL((rng() - 0.5) * 0.03, 0, (rng() - 0.45) * 0.14);
+      foliageInst.setColorAt(idx, col);
+      idx++;
+    }
+  }
+  foliageInst.instanceMatrix.needsUpdate = true;
+  if (foliageInst.instanceColor) foliageInst.instanceColor.needsUpdate = true;
+  scene.add(foliageInst);
+}
+
+// Slender dark bamboo accents framing left bank
+{
+  const bamMat = new THREE.MeshStandardMaterial({ color: '#263823', roughness: 0.42, metalness: 0.05 });
+  const rng = mulberry32(712);
+  for (let i = 0; i < 16; i++) {
+    const bx = -7.8 - rng() * 3.8;
+    const bz = -3.8 + rng() * 9.5;
+    const bh = 8.5 + rng() * 7.0;
+    const leanX = (rng() - 0.32) * 1.4;
+    const leanZ = (rng() - 0.5) * 1.2;
+    const curve = new THREE.CatmullRomCurve3([
+      new THREE.Vector3(bx, -0.2, bz),
+      new THREE.Vector3(bx + leanX * 0.4, bh * 0.5, bz + leanZ * 0.4),
+      new THREE.Vector3(bx + leanX, bh, bz + leanZ)
+    ]);
+    const culm = new THREE.Mesh(new THREE.TubeGeometry(curve, 12, 0.065 + rng() * 0.03, 6, false), bamMat);
+    scene.add(culm);
+  }
+}
+
+// ============================================================
+// HERO WATERFALL (DUAL PARTING PARABOLIC CURTAINS)
+// ============================================================
+const wfUniforms = {
+  uTime: { value: 0 },
+  uFlowOffset: { value: 0 },
+  uPart: { value: 0 },
+  uDawnBurst: { value: 0 },
+  uFreeze: { value: 0 }
+};
+
+function makeWaterfallShader(sideSign, opacityMul = 0.94) {
+  return new THREE.ShaderMaterial({
+    transparent: true,
+    depthWrite: false,
+    side: THREE.DoubleSide,
+    uniforms: {
+      uTime: wfUniforms.uTime,
+      uFlowOffset: wfUniforms.uFlowOffset,
+      uPart: wfUniforms.uPart,
+      uDawnBurst: wfUniforms.uDawnBurst,
+      uFreeze: wfUniforms.uFreeze,
+      uSide: { value: sideSign },
+      uOpacityMul: { value: opacityMul }
+    },
+    vertexShader: /* glsl */`
+      uniform float uTime;
+      uniform float uPart;
+      uniform float uSide;
+      varying vec2 vUv;
+      varying vec3 vWorldPos;
+      varying vec3 vNormalW;
+      void main() {
+        vUv = uv;
+        vec3 p = position;
+        // Organic curling edge flare when waterfall parts apart!
+        float innerEdge = uSide < 0.0 ? uv.x : (1.0 - uv.x);
+        float curl = pow(innerEdge, 3.0) * uPart;
+        p.z += curl * 2.2 * sin(uv.y * 3.14159);
+        p.x += uSide * curl * 0.55;
+        vec4 wp = modelMatrix * vec4(p, 1.0);
+        vWorldPos = wp.xyz;
+        vNormalW = normalize(mat3(modelMatrix) * normal);
+        gl_Position = projectionMatrix * viewMatrix * wp;
+      }
+    `,
+    fragmentShader: /* glsl */`
+      uniform float uTime;
+      uniform float uFlowOffset;
+      uniform float uPart;
+      uniform float uDawnBurst;
+      uniform float uFreeze;
+      uniform float uSide;
+      uniform float uOpacityMul;
+      varying vec2 vUv;
+      varying vec3 vWorldPos;
+      varying vec3 vNormalW;
+
+      float hash(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453123); }
+      float vnoise(vec2 p) {
+        vec2 i = floor(p), f = fract(p);
+        vec2 u = f * f * (3.0 - 2.0 * f);
+        return mix(mix(hash(i), hash(i + vec2(1, 0)), u.x),
+                   mix(hash(i + vec2(0, 1)), hash(i + vec2(1, 1)), u.x), u.y);
+      }
+      float fbm(vec2 p) {
+        float v = 0.0, a = 0.5;
+        for (int i = 0; i < 4; i++) {
+          v += a * vnoise(p);
+          p *= vec2(2.05, 1.98);
+          a *= 0.5;
+        }
+        return v;
+      }
+
+      void main() {
+        float uWorld = vUv.x + uSide * 0.5;
+        // Time-dilated flow coordinate driven by deterministic integral!
+        float scroll1 = uFlowOffset * 0.62;
+        float scroll2 = uFlowOffset * 0.94;
+        float nA = fbm(vec2(uWorld * 14.0, vUv.y * 5.2 + scroll1));
+        float nB = fbm(vec2(uWorld * 29.0 + 3.4, vUv.y * 10.5 + scroll2));
+        float streaks = fbm(vec2(uWorld * 44.0, vUv.y * 3.1 + scroll1 * 1.15));
+
+        float foam = smoothstep(0.32, 0.78, nA * 0.55 + nB * 0.45);
+        float fineLace = smoothstep(0.42, 0.85, streaks);
+
+        // Crest foam & bottom plunge spray thickening
+        float crestFoam = smoothstep(0.84, 1.0, vUv.y);
+        float baseFoam = smoothstep(0.24, 0.0, vUv.y);
+        float totalFoam = clamp(foam * 0.72 + fineLace * 0.46 + crestFoam * 0.85 + baseFoam * 0.95, 0.0, 1.0);
+
+        // Edge alpha fade: outer cliff edge always soft; inner seam crisp luminous curl when parting!
+        float outerFade = uSide < 0.0 ? smoothstep(0.0, 0.14, vUv.x) : smoothstep(1.0, 0.86, vUv.x);
+        float innerEdge = uSide < 0.0 ? vUv.x : (1.0 - vUv.x);
+        float innerPartRim = smoothstep(0.80, 0.99, innerEdge) * uPart;
+        float topFade = smoothstep(1.0, 0.95, vUv.y);
+        float botFade = smoothstep(0.0, 0.05, vUv.y);
+
+        // Base water tint (slate indigo cyan -> sunlit diamond ivory foam)
+        vec3 deepWater = mix(vec3(0.09, 0.19, 0.29), vec3(0.18, 0.30, 0.40), uDawnBurst * 0.65);
+        vec3 foamCol = mix(vec3(0.70, 0.82, 0.92), vec3(1.0, 0.90, 0.72), uDawnBurst * 0.72);
+        vec3 col = mix(deepWater, foamCol, totalFoam);
+
+        // Backlit golden edge shimmer on parted inner curtains!
+        col += vec3(1.0, 0.76, 0.42) * innerPartRim * (1.25 + uDawnBurst * 1.4);
+
+        // Diamond sparkle glint during stopped-time!
+        float sparkle = pow(max(fineLace * nB, 0.0), 4.0) * (0.45 + uFreeze * 1.65 + uDawnBurst * 0.8);
+        col += vec3(0.95, 0.94, 0.88) * sparkle * 1.25;
+
+        // Subtle crest sunlit backlight
+        col += vec3(1.0, 0.72, 0.42) * crestFoam * (0.18 + uDawnBurst * 0.55);
+
+        // Solid curtain when closed, cleanly parted edge when opening
+        float innerAlpha = mix(1.0, smoothstep(1.0, 0.94, innerEdge), uPart);
+        float alpha = outerFade * innerAlpha * topFade * botFade * (0.62 + totalFoam * 0.38) * uOpacityMul;
+        if (alpha < 0.01) discard;
+        gl_FragColor = vec4(col, clamp(alpha, 0.0, 1.0));
+      }
+    `
+  });
+}
+
+function createWaterfallCurtainGeo(w, h) {
+  const geo = new THREE.PlaneGeometry(w, h, 30, 54);
+  const pos = geo.attributes.position;
+  for (let i = 0; i < pos.count; i++) {
+    const x = pos.getX(i);
+    const y = pos.getY(i); // -h/2 .. +h/2
+    const t = (h * 0.5 - y) / h; // 0 at top crest, 1 at base pool
+    // Realistic parabolic free-fall arc forward over the lip
+    const zCurve = Math.pow(t, 0.65) * 2.25 - Math.sin(t * Math.PI) * 0.32;
+    const ripple = Math.sin(x * 1.3 + t * 5.0) * 0.08 * t;
+    pos.setZ(i, zCurve + ripple);
+  }
+  geo.computeVertexNormals();
+  return geo;
+}
+
+const wfLeftGroup = new THREE.Group();
+const wfRightGroup = new THREE.Group();
+scene.add(wfLeftGroup, wfRightGroup);
+
+const wfCurtainGeo = createWaterfallCurtainGeo(5.85, WATERFALL_TOP_Y + 0.5);
+const wfLeft = new THREE.Mesh(wfCurtainGeo, makeWaterfallShader(-1.0, 0.95));
+wfLeft.position.set(-2.75, WATERFALL_TOP_Y * 0.5 - 0.1, WATERFALL_Z);
+wfLeftGroup.add(wfLeft);
+
+const wfRight = new THREE.Mesh(wfCurtainGeo, makeWaterfallShader(1.0, 0.95));
+wfRight.position.set(2.75, WATERFALL_TOP_Y * 0.5 - 0.1, WATERFALL_Z);
+wfRightGroup.add(wfRight);
+
+// Secondary gossamer spray veil slightly in front for volumetric thickness
+const wfVeilGeo = createWaterfallCurtainGeo(6.1, WATERFALL_TOP_Y + 0.2);
+const wfLeftVeil = new THREE.Mesh(wfVeilGeo, makeWaterfallShader(-1.0, 0.38));
+wfLeftVeil.position.set(-2.85, WATERFALL_TOP_Y * 0.5, WATERFALL_Z + 0.55);
+wfLeftGroup.add(wfLeftVeil);
+
+const wfRightVeil = new THREE.Mesh(wfVeilGeo, makeWaterfallShader(1.0, 0.38));
+wfRightVeil.position.set(2.85, WATERFALL_TOP_Y * 0.5, WATERFALL_Z + 0.55);
+wfRightGroup.add(wfRightVeil);
+
+// ============================================================
+// REFLECTIVE PLUNGE POOL WATER SHADER
+// ============================================================
+const waterUniforms = {
+  uTime: { value: 0 },
+  uFlowOffset: { value: 0 },
+  uDawnBurst: { value: 0 },
+  uFreeze: { value: 0 },
+  uPart: { value: 0 },
+  uKiRing: { value: 0 },
+  uRippleAge: { value: -10.0 },
+  uLeafPos: { value: new THREE.Vector2(LEAF_IMPACT_POS.x, LEAF_IMPACT_POS.z) },
+  uMasterPos: { value: new THREE.Vector2(MASTER_POS.x, MASTER_POS.z) },
+  uSunDir: { value: new THREE.Vector3(0.0, 0.22, -0.97).normalize() },
+  uLanternPos: { value: new THREE.Vector3(-4.8, 2.75, 1.2) },
+  uLanternFlicker: { value: 1.0 }
+};
+
+const waterMat = new THREE.ShaderMaterial({
+  uniforms: waterUniforms,
+  vertexShader: /* glsl */`
+    varying vec3 vWorldPos;
+    void main() {
+      vec4 wp = modelMatrix * vec4(position, 1.0);
+      vWorldPos = wp.xyz;
+      gl_Position = projectionMatrix * viewMatrix * wp;
+    }
+  `,
+  fragmentShader: /* glsl */`
+    uniform float uTime;
+    uniform float uFlowOffset;
+    uniform float uDawnBurst;
+    uniform float uFreeze;
+    uniform float uPart;
+    uniform float uKiRing;
+    uniform float uRippleAge;
+    uniform vec2 uLeafPos;
+    uniform vec2 uMasterPos;
+    uniform vec3 uSunDir;
+    uniform vec3 uLanternPos;
+    uniform float uLanternFlicker;
+    varying vec3 vWorldPos;
+
+    float hash(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453123); }
+    float vnoise(vec2 p) {
+      vec2 i = floor(p), f = fract(p);
+      vec2 u = f * f * (3.0 - 2.0 * f);
+      return mix(mix(hash(i), hash(i + vec2(1, 0)), u.x),
+                 mix(hash(i + vec2(0, 1)), hash(i + vec2(1, 1)), u.x), u.y);
+    }
+
+    float waveHeight(vec2 p) {
+      float wt = uFlowOffset * 0.95;
+      float w = 0.0;
+      // Gentle calm surface micro-ripples (almost glass-still when frozen!)
+      float calmScale = mix(1.0, 0.12, uFreeze);
+      w += sin(p.x * 0.85 + wt * 0.9) * cos(p.y * 0.72 - wt * 0.65) * 0.018 * calmScale;
+      w += (vnoise(p * 1.4 + vec2(wt * 0.25, -wt * 0.35)) - 0.5) * 0.025 * calmScale;
+      w += (vnoise(p * 3.8 - vec2(wt * 0.45, wt * 0.22)) - 0.5) * 0.012 * calmScale;
+
+      // Ambient waterfall splash rings radiating forward from cascade base
+      float fallD = length((p - vec2(0.0, -13.2)) * vec2(0.68, 1.0));
+      float fallFade = exp(-fallD * 0.16) * (1.0 - uPart * 0.78);
+      w += sin(fallD * 6.5 - wt * 4.6) * 0.045 * fallFade;
+
+      // HERO LEAF IMPACT CONCENTRIC RIPPLE TRAIN (razor crisp!)
+      if (uRippleAge > 0.0) {
+        float dLeaf = length(p - uLeafPos);
+        float front = uRippleAge * 2.55;
+        float env = exp(-pow((dLeaf - front) * 0.72, 2.0)) * exp(-uRippleAge * 0.14);
+        float trail = smoothstep(front + 0.3, front - 2.6, dLeaf) * exp(-dLeaf * 0.28) * exp(-uRippleAge * 0.22);
+        w += sin((dLeaf - front) * 14.5) * (env * 0.11 + trail * 0.045);
+      }
+
+      // Master Ki subtle harmonic concentric ripples!
+      if (uKiRing > 0.001) {
+        float dM = length(p - uMasterPos);
+        float kWave = sin(dM * 5.2 - uTime * 3.4);
+        float kEnv = smoothstep(1.4, 2.1, dM) * exp(-max(dM - 2.1, 0.0) * 0.24);
+        w += kWave * kEnv * 0.042 * uKiRing;
+      }
+
+      return w;
+    }
+
+    void main() {
+      vec2 p = vWorldPos.xz;
+      float e = 0.06;
+      float hC = waveHeight(p);
+      float hX = waveHeight(p + vec2(e, 0.0));
+      float hZ = waveHeight(p + vec2(0.0, e));
+      vec3 N = normalize(vec3(hC - hX, e * 1.45, hC - hZ));
+
+      vec3 V = normalize(cameraPosition - vWorldPos);
+      vec3 R = reflect(-V, N);
+
+      float fresnel = clamp(0.04 + 0.96 * pow(1.0 - max(dot(N, V), 0.0), 4.2), 0.0, 1.0);
+
+      // Deep dark emerald-indigo plunge pool body
+      vec3 deepCol = mix(vec3(0.015, 0.036, 0.056), vec3(0.025, 0.055, 0.075), uDawnBurst);
+
+      // Procedural reflection of dawn sky & canyon glow
+      float rElev = clamp(R.y, 0.0, 1.0);
+      vec3 skyReflHor = mix(vec3(0.32, 0.29, 0.34), vec3(0.95, 0.62, 0.36), uDawnBurst * 0.88);
+      vec3 skyReflZen = mix(vec3(0.05, 0.095, 0.19), vec3(0.11, 0.18, 0.30), uDawnBurst * 0.65);
+      vec3 reflCol = mix(skyReflHor, skyReflZen, smoothstep(0.0, 0.45, rElev));
+
+      // Mirror canyon silhouette shadow slightly darkening side edges of reflection
+      float sideMask = smoothstep(5.0, 16.0, abs(vWorldPos.x));
+      reflCol *= mix(1.0, 0.42, sideMask);
+
+      // Dawn Sun reflection path (shimmers explosively when waterfall parts!)
+      float sunDot = max(dot(R, normalize(uSunDir)), 0.0);
+      vec3 sunSpec = vec3(1.0, 0.78, 0.46) * (pow(sunDot, 16.0) * 0.35 + pow(sunDot, 140.0) * 1.9) * (0.35 + uDawnBurst * 1.95);
+      // Narrow sun reflection through closed vs parted falls
+      float canyonOpen = mix(0.28, 1.0, uPart);
+      reflCol += sunSpec * canyonOpen;
+
+      // Warm stone lantern reflection streak on the pool!
+      vec3 L = normalize(uLanternPos - vWorldPos);
+      float lDist = length(uLanternPos - vWorldPos);
+      vec3 H = normalize(L + V);
+      float lSpec = pow(max(dot(N, H), 0.0), 42.0) * (9.5 / (1.0 + lDist * lDist * 0.12));
+      reflCol += vec3(1.0, 0.58, 0.22) * lSpec * uLanternFlicker;
+
+      vec3 col = mix(deepCol, reflCol, fresnel * 0.88);
+
+      // Plunge foam apron right beneath the waterfall impact zone
+      float dFallX = abs(vWorldPos.x);
+      float dFallZ = abs(vWorldPos.z + 13.3);
+      float foamWidth = mix(5.8, 3.0, uPart);
+      float foamBand = smoothstep(foamWidth, foamWidth * 0.45, dFallX) * smoothstep(3.4, 0.0, dFallZ);
+      float foamOffset = uPart * 5.6;
+      float fSplit = smoothstep(2.4, 0.5, abs(abs(vWorldPos.x) - foamOffset)) * smoothstep(3.2, 0.0, dFallZ) * uPart;
+      float fNoise = vnoise(p * 2.8 + vec2(0.0, -uFlowOffset * 1.4));
+      float foamAmt = clamp(max(foamBand * (1.0 - uPart), fSplit) * smoothstep(0.25, 0.78, fNoise), 0.0, 1.0);
+      vec3 foamColor = mix(vec3(0.65, 0.78, 0.88), vec3(1.0, 0.88, 0.68), uDawnBurst * 0.75);
+      col = mix(col, foamColor, foamAmt * 0.82);
+
+      // Luminous golden-white crest glow on the Hero Leaf impact ripple ring!
+      if (uRippleAge > 0.0) {
+        float dLeaf = length(p - uLeafPos);
+        float front = uRippleAge * 2.55;
+        float ring1 = exp(-pow((dLeaf - front) * 4.5, 2.0));
+        float ring2 = exp(-pow((dLeaf - max(front - 0.62, 0.0)) * 5.2, 2.0)) * step(0.62, front);
+        float fade = exp(-uRippleAge * 0.24);
+        col += vec3(1.0, 0.82, 0.48) * (ring1 * 1.45 + ring2 * 0.55) * fade;
+      }
+
+      // Delicate glowing geometric water-ripple halo around the Master's boulder!
+      if (uKiRing > 0.001) {
+        float dM = length(p - uMasterPos);
+        float rA = exp(-pow((dM - 2.38) * 14.0, 2.0));
+        float rB = exp(-pow((dM - 3.05 - sin(uTime * 1.2) * 0.08) * 12.0, 2.0));
+        float rWave = smoothstep(0.82, 0.99, sin(dM * 5.2 - uTime * 3.2)) * smoothstep(2.0, 2.6, dM) * exp(-max(dM - 2.6, 0.0) * 0.28);
+        col += vec3(1.0, 0.80, 0.42) * (rA * 1.35 + rB * 0.65 + rWave * 0.52) * uKiRing;
+      }
+
+      gl_FragColor = vec4(col, 1.0);
+    }
+  `
+});
+
+const waterMesh = new THREE.Mesh(new THREE.CircleGeometry(36, 96), waterMat);
+waterMesh.rotation.x = -Math.PI / 2;
+waterMesh.position.set(0, 0.0, -3.5);
+scene.add(waterMesh);
+
+// ============================================================
+// THE MASTER (SCULPTED, ARTICULATED CHARACTER RIG)
+// ============================================================
+const masterGroup = new THREE.Group();
+masterGroup.position.copy(MASTER_POS);
+masterGroup.rotation.y = Math.PI; // Faces -Z (toward the waterfall!)
+scene.add(masterGroup);
+
+const indigoMat = new THREE.MeshStandardMaterial({
+  map: fabricTex,
+  color: '#223149',
+  roughness: 0.72,
+  metalness: 0.06,
+  side: THREE.DoubleSide
+});
+const innerWhiteMat = new THREE.MeshStandardMaterial({
+  color: '#d8d5cc',
+  roughness: 0.82,
+  side: THREE.DoubleSide
+});
+const sashMat = new THREE.MeshStandardMaterial({
+  color: '#9b2920',
+  roughness: 0.62,
+  metalness: 0.08,
+  side: THREE.DoubleSide
+});
+const goldTrimMat = new THREE.MeshStandardMaterial({
+  color: '#cfa14b',
+  roughness: 0.34,
+  metalness: 0.72
+});
+const skinMat = new THREE.MeshStandardMaterial({
+  color: '#c99f81',
+  roughness: 0.64,
+  metalness: 0.02
+});
+const hairMat = new THREE.MeshStandardMaterial({
+  color: '#17191f',
+  roughness: 0.56,
+  metalness: 0.10
+});
+
+// Sculpted lower base (hakama / folded seiza cushion transforming smoothly into standing pleated skirt!)
+const lowerSkirtPts = [
+  new THREE.Vector2(0.0, 0.0),
+  new THREE.Vector2(0.56, 0.0),
+  new THREE.Vector2(0.52, 0.18),
+  new THREE.Vector2(0.36, 0.62),
+  new THREE.Vector2(0.24, 1.0),
+  new THREE.Vector2(0.0, 1.0)
+];
+const lowerSkirtGeo = new THREE.LatheGeometry(lowerSkirtPts, 24);
+// Subtle hakama pleats around circumference
+{
+  const p = lowerSkirtGeo.attributes.position;
+  for (let i = 0; i < p.count; i++) {
+    const x = p.getX(i), y = p.getY(i), z = p.getZ(i);
+    const ang = Math.atan2(z, x);
+    const pleat = Math.sin(ang * 10.0) * 0.018 * (1.0 - y * 0.5);
+    const r = Math.hypot(x, z);
+    if (r > 0.05) {
+      p.setX(i, x * (1.0 + pleat / r) * 1.15);
+      p.setZ(i, z * (1.0 + pleat / r) * 0.92);
+    }
+  }
+  lowerSkirtGeo.computeVertexNormals();
+}
+const lowerHakama = new THREE.Mesh(lowerSkirtGeo, indigoMat);
+lowerHakama.castShadow = true;
+lowerHakama.receiveShadow = true;
+masterGroup.add(lowerHakama);
+
+// Seated lap base cushion folds (fades slightly downward when standing)
+const foldedLegs = new THREE.Mesh(
+  new THREE.SphereGeometry(0.46, 20, 14),
+  indigoMat
+);
+foldedLegs.scale.set(1.22, 0.42, 0.96);
+foldedLegs.position.set(0, 0.18, 0.08);
+foldedLegs.castShadow = true;
+masterGroup.add(foldedLegs);
+
+// Articulated upper body pivot (moves smoothly upward as Master rises!)
+const upperBody = new THREE.Group();
+upperBody.position.set(0, 0.34, 0);
+masterGroup.add(upperBody);
+
+// Wide obi waist sash
+const obi = new THREE.Mesh(new THREE.CylinderGeometry(0.255, 0.275, 0.22, 20), sashMat);
+obi.scale.set(1.12, 1.0, 0.85);
+obi.position.set(0, 0.10, 0);
+obi.castShadow = true;
+upperBody.add(obi);
+const obiGold = new THREE.Mesh(new THREE.CylinderGeometry(0.26, 0.265, 0.04, 20), goldTrimMat);
+obiGold.scale.set(1.13, 1.0, 0.86);
+obiGold.position.set(0, 0.10, 0);
+upperBody.add(obiGold);
+
+// Sculpted torso (haori kimono jacket)
+const torsoGeo = new THREE.CylinderGeometry(0.295, 0.24, 0.64, 20);
+const torso = new THREE.Mesh(torsoGeo, indigoMat);
+torso.scale.set(1.18, 1.0, 0.82);
+torso.position.set(0, 0.48, 0);
+torso.castShadow = true;
+upperBody.add(torso);
+
+// Crisp overlapping white under-robe collar (V-neck)
+const collarL = new THREE.Mesh(new THREE.BoxGeometry(0.06, 0.38, 0.06), innerWhiteMat);
+collarL.position.set(-0.075, 0.62, 0.205);
+collarL.rotation.set(-0.18, 0.25, -0.34);
+upperBody.add(collarL);
+const collarR = new THREE.Mesh(new THREE.BoxGeometry(0.06, 0.38, 0.06), innerWhiteMat);
+collarR.position.set(0.075, 0.62, 0.205);
+collarR.rotation.set(-0.18, -0.25, 0.34);
+upperBody.add(collarR);
+
+// Outer kimono dark-trimmed lapels
+const lapelL = new THREE.Mesh(new THREE.BoxGeometry(0.05, 0.42, 0.06), goldTrimMat);
+lapelL.position.set(-0.125, 0.56, 0.21);
+lapelL.rotation.set(-0.15, 0.25, -0.22);
+upperBody.add(lapelL);
+const lapelR = new THREE.Mesh(new THREE.BoxGeometry(0.05, 0.42, 0.06), goldTrimMat);
+lapelR.position.set(0.125, 0.56, 0.21);
+lapelR.rotation.set(-0.15, -0.25, 0.22);
+upperBody.add(lapelR);
+
+// Dynamic flowing back sash ribbons (vermilion silk animated with ki & wind!)
+const ribbonGeo = new THREE.PlaneGeometry(0.14, 0.92, 2, 16);
+ribbonGeo.translate(0, -0.46, 0);
+const ribbonL = new THREE.Mesh(ribbonGeo.clone(), sashMat);
+ribbonL.position.set(-0.08, 0.14, -0.23);
+upperBody.add(ribbonL);
+const ribbonR = new THREE.Mesh(ribbonGeo.clone(), sashMat);
+ribbonR.position.set(0.08, 0.14, -0.23);
+upperBody.add(ribbonR);
+const ribbonBasePos = [];
+for (let i = 0; i < ribbonGeo.attributes.position.count; i++) {
+  ribbonBasePos.push([ribbonGeo.attributes.position.getX(i), ribbonGeo.attributes.position.getY(i), ribbonGeo.attributes.position.getZ(i)]);
+}
+
+function animateRibbon(mesh, t, freezeAmt, boost, phaseOffset) {
+  const pos = mesh.geometry.attributes.position;
+  const speed = lerp(2.2, 0.18, freezeAmt) + boost * 4.5;
+  const amp = 0.08 + boost * 0.42;
+  for (let i = 0; i < pos.count; i++) {
+    const [bx, by, bz] = ribbonBasePos[i];
+    const h = clamp(-by / 0.92, 0, 1);
+    const wave = Math.sin(h * 4.2 - t * speed + phaseOffset) * h * amp;
+    const flare = boost * h * h * 0.45;
+    pos.setXYZ(i, bx + wave * 0.35, by + flare * 0.2, bz - flare - Math.abs(wave) * 0.55 - 0.06 * h);
+  }
+  pos.needsUpdate = true;
+  mesh.geometry.computeVertexNormals();
+}
+
+// Sculpted neck & dignified serene head
+const headPivot = new THREE.Group();
+headPivot.position.set(0, 0.84, 0.01);
+upperBody.add(headPivot);
+
+const neck = new THREE.Mesh(new THREE.CylinderGeometry(0.075, 0.09, 0.14, 14), skinMat);
+neck.position.set(0, 0.04, 0);
+headPivot.add(neck);
+
+const head = new THREE.Mesh(new THREE.SphereGeometry(0.148, 22, 18), skinMat);
+head.scale.set(0.92, 1.08, 1.02);
+head.position.set(0, 0.21, 0.01);
+head.castShadow = true;
+headPivot.add(head);
+
+// Subtle nose bridge & calm brow profile for crisp backlit silhouette
+const nose = new THREE.Mesh(new THREE.ConeGeometry(0.024, 0.065, 6), skinMat);
+nose.rotation.x = Math.PI * 0.52;
+nose.position.set(0, 0.195, 0.155);
+headPivot.add(nose);
+
+// Dark sculpted hair crown + dignified topknot (chonmage/samurai bun)
+const hairCap = new THREE.Mesh(new THREE.SphereGeometry(0.152, 20, 16, 0, Math.PI * 2, 0, Math.PI * 0.60), hairMat);
+hairCap.scale.set(0.94, 1.06, 1.04);
+hairCap.position.set(0, 0.225, -0.005);
+hairCap.rotation.x = -0.18;
+headPivot.add(hairCap);
+const topknot = new THREE.Mesh(new THREE.SphereGeometry(0.068, 12, 10), hairMat);
+topknot.scale.set(0.9, 1.15, 1.2);
+topknot.position.set(0, 0.345, -0.075);
+headPivot.add(topknot);
+const hairTie = new THREE.Mesh(new THREE.TorusGeometry(0.046, 0.011, 8, 14), goldTrimMat);
+hairTie.position.set(0, 0.325, -0.055);
+hairTie.rotation.x = 0.6;
+headPivot.add(hairTie);
+
+// Articulated shoulders & draped wide kimono sleeves
+function buildArm(side) {
+  const sh = new THREE.Group();
+  sh.position.set(side * 0.32, 0.72, 0);
+  upperBody.add(sh);
+
+  const upper = new THREE.Mesh(new THREE.CapsuleGeometry(0.105, 0.26, 8, 14), indigoMat);
+  upper.position.set(0, -0.15, 0);
+  upper.castShadow = true;
+  sh.add(upper);
+
+  // Draping iconic square-ish kimono sleeve hang
+  const sleeve = new THREE.Mesh(new THREE.BoxGeometry(0.16, 0.42, 0.30), indigoMat);
+  sleeve.position.set(side * 0.03, -0.26, -0.06);
+  sleeve.castShadow = true;
+  sh.add(sleeve);
+
+  const elbow = new THREE.Group();
+  elbow.position.set(0, -0.32, 0);
+  sh.add(elbow);
+
+  const fore = new THREE.Mesh(new THREE.CapsuleGeometry(0.088, 0.24, 8, 14), indigoMat);
+  fore.position.set(0, -0.13, 0);
+  fore.castShadow = true;
+  elbow.add(fore);
+
+  const cuff = new THREE.Mesh(new THREE.CylinderGeometry(0.095, 0.098, 0.04, 14), innerWhiteMat);
+  cuff.position.set(0, -0.24, 0);
+  elbow.add(cuff);
+
+  const hand = new THREE.Mesh(new THREE.SphereGeometry(0.056, 12, 10), skinMat);
+  hand.scale.set(0.82, 1.15, 0.55);
+  hand.position.set(0, -0.30, 0.01);
+  elbow.add(hand);
+
+  return { sh, elbow };
+}
+const armL = buildArm(-1);
+const armR = buildArm(1);
+
+// Subtle sedge bamboo hat (kasa) resting peacefully beside the Master
+const kasa = new THREE.Mesh(
+  new THREE.ConeGeometry(0.46, 0.19, 20),
+  new THREE.MeshStandardMaterial({ color: '#6b5336', roughness: 0.88, side: THREE.DoubleSide })
+);
+kasa.position.set(0.95, 0.81, -2.65);
+kasa.rotation.set(0.06, 0.4, -0.05);
+kasa.castShadow = true;
+scene.add(kasa);
+
+// Subtle luminous ki aura ring floating gently behind shoulders during peak awakening
+const auraRingMat = new THREE.ShaderMaterial({
+  transparent: true,
+  depthWrite: false,
+  blending: THREE.AdditiveBlending,
+  side: THREE.DoubleSide,
+  uniforms: { uIntensity: { value: 0 }, uTime: { value: 0 } },
+  vertexShader: /* glsl */`
+    varying vec2 vUv;
+    void main() { vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }
+  `,
+  fragmentShader: /* glsl */`
+    uniform float uIntensity;
+    uniform float uTime;
+    varying vec2 vUv;
+    void main() {
+      vec2 d = vUv - 0.5;
+      float r = length(d) * 2.0;
+      float a = atan(d.y, d.x);
+      float ring = exp(-pow((r - 0.72) * 18.0, 2.0));
+      float inner = exp(-pow((r - 0.58) * 22.0, 2.0)) * (0.65 + 0.35 * sin(a * 12.0 + uTime * 2.4));
+      float glow = exp(-r * r * 3.8) * 0.25;
+      float val = (ring * 0.9 + inner * 0.42 + glow) * uIntensity;
+      gl_FragColor = vec4(vec3(1.0, 0.78, 0.42) * val, clamp(val, 0.0, 1.0));
+    }
+  `
+});
+const auraRing = new THREE.Mesh(new THREE.PlaneGeometry(3.2, 3.2), auraRingMat);
+auraRing.position.set(0, 0.65, -0.32);
+upperBody.add(auraRing);
+
+// ============================================================
+// WHITE HERON / EGRET (白鷺)
+// ============================================================
+const heronGroup = new THREE.Group();
+scene.add(heronGroup);
+const featherMat = new THREE.MeshStandardMaterial({
+  color: '#dce2eb',
+  roughness: 0.65,
+  metalness: 0.02,
+  emissive: '#38465a',
+  emissiveIntensity: 0.16,
+  side: THREE.DoubleSide
+});
+const beakMat = new THREE.MeshStandardMaterial({ color: '#cfa346', roughness: 0.45 });
+const legMat = new THREE.MeshStandardMaterial({ color: '#2b2d30', roughness: 0.7 });
+
+const hBody = new THREE.Mesh(new THREE.SphereGeometry(0.18, 16, 12), featherMat);
+hBody.scale.set(0.88, 0.72, 1.95);
+heronGroup.add(hBody);
+
+const hNeckPivot = new THREE.Group();
+hNeckPivot.position.set(0, 0.09, 0.26);
+heronGroup.add(hNeckPivot);
+const hNeckCurve = new THREE.CatmullRomCurve3([
+  new THREE.Vector3(0, 0, 0),
+  new THREE.Vector3(0, 0.14, 0.12),
+  new THREE.Vector3(0, 0.36, 0.02),
+  new THREE.Vector3(0, 0.46, 0.14)
+]);
+const hNeck = new THREE.Mesh(new THREE.TubeGeometry(hNeckCurve, 12, 0.046, 8, false), featherMat);
+hNeckPivot.add(hNeck);
+const hHead = new THREE.Mesh(new THREE.SphereGeometry(0.068, 12, 10), featherMat);
+hHead.scale.set(0.86, 0.85, 1.25);
+hHead.position.set(0, 0.48, 0.16);
+hNeckPivot.add(hHead);
+const hBeak = new THREE.Mesh(new THREE.ConeGeometry(0.024, 0.26, 6), beakMat);
+hBeak.rotation.x = Math.PI * 0.52;
+hBeak.position.set(0, 0.46, 0.33);
+hNeckPivot.add(hBeak);
+
+const hTail = new THREE.Mesh(new THREE.ConeGeometry(0.12, 0.36, 6), featherMat);
+hTail.rotation.x = -Math.PI * 0.52;
+hTail.scale.set(1.0, 1.0, 0.3);
+hTail.position.set(0, -0.02, -0.44);
+heronGroup.add(hTail);
+
+const hLegs = new THREE.Group();
+heronGroup.add(hLegs);
+for (const side of [-1, 1]) {
+  const leg = new THREE.Mesh(new THREE.CylinderGeometry(0.012, 0.010, 0.62, 6), legMat);
+  leg.position.set(side * 0.06, -0.34, -0.02);
+  hLegs.add(leg);
+}
+
+function buildHeronWing(side) {
+  const root = new THREE.Group();
+  root.position.set(side * 0.12, 0.06, 0.06);
+  heronGroup.add(root);
+  const inner = new THREE.Mesh(new THREE.BoxGeometry(0.58, 0.032, 0.34), featherMat);
+  inner.position.set(side * 0.29, 0, -0.04);
+  root.add(inner);
+  const tipPivot = new THREE.Group();
+  tipPivot.position.set(side * 0.56, 0, -0.02);
+  root.add(tipPivot);
+  const tipShape = new THREE.Shape();
+  tipShape.moveTo(0, 0.16);
+  tipShape.quadraticCurveTo(side * 0.35, 0.14, side * 0.68, -0.10);
+  tipShape.lineTo(side * 0.26, -0.22);
+  tipShape.lineTo(0, -0.18);
+  tipShape.closePath();
+  const outer = new THREE.Mesh(new THREE.ShapeGeometry(tipShape), featherMat);
+  outer.rotation.x = -Math.PI * 0.5;
+  tipPivot.add(outer);
+  return { root, tipPivot };
+}
+const hWingL = buildHeronWing(-1);
+const hWingR = buildHeronWing(1);
+
+// ============================================================
+// HERO SINGLE CRIMSON MAPLE LEAF (CATALYST OF THE MIRACLE!)
+// ============================================================
+const heroLeafMat = new THREE.MeshStandardMaterial({
+  map: heroLeafTex,
+  alphaTest: 0.36,
+  side: THREE.DoubleSide,
+  roughness: 0.36,
+  metalness: 0.04,
+  emissive: '#cc290e',
+  emissiveIntensity: 0.65
+});
+const heroLeaf = new THREE.Mesh(createCurvedLeafGeometry(0.46), heroLeafMat);
+heroLeaf.castShadow = true;
+scene.add(heroLeaf);
+
+// Faint golden rim halo moving softly with the hero leaf during its climactic descent
+const heroLeafGlow = new THREE.PointLight('#ff7b36', 0.0, 5.5, 1.8);
+scene.add(heroLeafGlow);
+
+// ============================================================
+// SUSPENDED & SWIRLING WATER DROPLETS (POINTS + INSTANCED GLOSS)
+// ============================================================
+const DROP_COUNT = 3800;
+const dropGeo = new THREE.BufferGeometry();
+const dropSeeds = new Float32Array(DROP_COUNT * 4);
+const dropBasePos = new Float32Array(DROP_COUNT * 3);
+{
+  const rng = mulberry32(4242);
+  for (let i = 0; i < DROP_COUNT; i++) {
+    // 60% around waterfall curtain, 40% scattered across plunge mist / foreground for breathtaking bullet-time parallax!
+    const zone = rng();
+    let x, y, z;
+    if (zone < 0.58) {
+      x = (rng() - 0.5) * 11.4;
+      y = rng() * WATERFALL_TOP_Y;
+      z = WATERFALL_Z + 0.8 + rng() * 5.2;
+    } else if (zone < 0.86) {
+      const a = rng() * Math.PI * 2;
+      const r = 1.6 + rng() * 6.8;
+      x = Math.cos(a) * r;
+      y = 0.35 + rng() * 11.5;
+      z = -3.2 + Math.sin(a) * r * 1.15;
+    } else {
+      x = (rng() - 0.5) * 16.0;
+      y = 0.25 + rng() * 14.0;
+      z = -12.0 + rng() * 16.0;
+    }
+    dropBasePos[i * 3] = x;
+    dropBasePos[i * 3 + 1] = y;
+    dropBasePos[i * 3 + 2] = z;
+    dropSeeds[i * 4] = rng();
+    dropSeeds[i * 4 + 1] = rng() * Math.PI * 2;
+    dropSeeds[i * 4 + 2] = 0.6 + rng() * 1.4;
+    dropSeeds[i * 4 + 3] = zone;
+  }
+  dropGeo.setAttribute('position', new THREE.BufferAttribute(dropBasePos, 3));
+  dropGeo.setAttribute('aSeed', new THREE.BufferAttribute(dropSeeds, 4));
+}
+
+const dropUniforms = {
+  uTime: { value: 0 },
+  uFlowOffset: { value: 0 },
+  uFreeze: { value: 0 },
+  uPart: { value: 0 },
+  uAscend: { value: 0 },
+  uDawnBurst: { value: 0 },
+  uPixelRatio: { value: Math.min(window.devicePixelRatio || 1, 2) }
+};
+
+const dropMat = new THREE.ShaderMaterial({
+  transparent: true,
+  depthWrite: false,
+  blending: THREE.AdditiveBlending,
+  uniforms: dropUniforms,
+  vertexShader: /* glsl */`
+    attribute vec4 aSeed;
+    uniform float uTime;
+    uniform float uFlowOffset;
+    uniform float uFreeze;
+    uniform float uPart;
+    uniform float uAscend;
+    uniform float uDawnBurst;
+    uniform float uPixelRatio;
+    varying float vGlint;
+    varying float vZone;
+    void main() {
+      vec3 p = position;
+      float s0 = aSeed.x;
+      float sAng = aSeed.y;
+      float sSpd = aSeed.z;
+      float zone = aSeed.w;
+      vZone = zone;
+
+      // Deterministic vertical cascade driven by exact flow integral!
+      float fallSpan = 21.5;
+      float yFlow = mod(p.y - uFlowOffset * (4.2 * sSpd), fallSpan);
+      p.y = yFlow + 0.18;
+
+      // Spread outward smoothly when the waterfall parts!
+      if (zone < 0.58) {
+        float side = p.x >= 0.0 ? 1.0 : -1.0;
+        p.x += side * uPart * (5.2 + s0 * 1.8);
+      }
+
+      // Colossal upward double-helix vortex ribbon during the miracle!
+      float swirlAng = sAng + uTime * (0.95 + s0 * 0.5) + p.y * 0.28;
+      float swirlRad = 2.6 + s0 * 6.4 + sin(p.y * 0.35 + sAng) * 0.85;
+      vec3 vortexPos = vec3(
+        cos(swirlAng) * swirlRad,
+        mod(position.y + uTime * (3.6 + sSpd * 1.4), 19.5) + 0.5,
+        -5.8 + sin(swirlAng) * swirlRad * 1.08
+      );
+      p = mix(p, vortexPos, uAscend);
+
+      // Gentle drift hover when frozen
+      float hover = sin(uTime * 1.1 + sAng) * 0.04 * uFreeze;
+      p.y += hover;
+
+      vec4 mv = modelViewMatrix * vec4(p, 1.0);
+      gl_Position = projectionMatrix * mv;
+      float dist = max(-mv.z, 0.5);
+      float baseSize = mix(10.0, 26.0, s0) * (1.0 + uFreeze * 0.55 + uAscend * 0.4);
+      gl_PointSize = clamp(baseSize * uPixelRatio / dist * 1.8, 1.2, 42.0);
+      vGlint = 0.45 + 0.55 * sin(uTime * 3.8 + sAng * 7.0);
+    }
+  `,
+  fragmentShader: /* glsl */`
+    uniform float uFreeze;
+    uniform float uDawnBurst;
+    varying float vGlint;
+    varying float vZone;
+    void main() {
+      vec2 uv = gl_PointCoord - 0.5;
+      float d = length(uv);
+      if (d > 0.5) discard;
+      float core = exp(-d * d * 24.0);
+      float rim = smoothstep(0.48, 0.22, d) * smoothstep(0.05, 0.24, d) * 0.45;
+      vec3 coolDrop = vec3(0.76, 0.88, 1.0);
+      vec3 goldDrop = vec3(1.0, 0.84, 0.52);
+      vec3 col = mix(coolDrop, goldDrop, uDawnBurst * 0.85 + uFreeze * 0.35);
+      float intensity = (core * 1.1 + rim) * (0.42 + uFreeze * 0.72 + uDawnBurst * 0.65) * (0.72 + vGlint * 0.48);
+      gl_FragColor = vec4(col * intensity, clamp(intensity, 0.0, 0.95));
+    }
+  `
+});
+
+const dropPoints = new THREE.Points(dropGeo, dropMat);
+dropPoints.frustumCulled = false;
+scene.add(dropPoints);
+
+// Larger glossy hero spheres around the Master for tactile close-up bullet-time parallax!
+const HERO_DROP_COUNT = 260;
+const heroDropGeo = new THREE.SphereGeometry(0.042, 10, 8);
+const heroDropMat = new THREE.MeshPhysicalMaterial({
+  color: '#dceeff',
+  roughness: 0.04,
+  metalness: 0.05,
+  transmission: 0.85,
+  ior: 1.33,
+  thickness: 0.25,
+  emissive: '#ffd59a',
+  emissiveIntensity: 0.12
+});
+const heroDropInst = new THREE.InstancedMesh(heroDropGeo, heroDropMat, HERO_DROP_COUNT);
+heroDropInst.frustumCulled = false;
+const heroDropData = [];
+{
+  const rng = mulberry32(8181);
+  for (let i = 0; i < HERO_DROP_COUNT; i++) {
+    const a = rng() * Math.PI * 2;
+    const r = 1.45 + rng() * 5.2;
+    heroDropData.push({
+      ang: a,
+      rad: r,
+      y0: 0.4 + rng() * 6.5,
+      spd: 0.7 + rng() * 1.1,
+      sc: 0.45 + rng() * 1.25
+    });
+  }
+}
+scene.add(heroDropInst);
+
+// ============================================================
+// DRIFTING & SPIRALING AUTUMN MAPLE LEAVES (INSTANCED)
+// ============================================================
+const DRIFT_LEAF_COUNT = 260;
+const driftLeafGeo = createCurvedLeafGeometry(0.32);
+const driftLeafMat = new THREE.MeshStandardMaterial({
+  map: leafTex,
+  alphaTest: 0.42,
+  side: THREE.DoubleSide,
+  roughness: 0.45,
+  metalness: 0.03,
+  emissive: '#591108',
+  emissiveIntensity: 0.42
+});
+const driftLeafInst = new THREE.InstancedMesh(driftLeafGeo, driftLeafMat, DRIFT_LEAF_COUNT);
+driftLeafInst.frustumCulled = false;
+const driftLeafData = [];
+{
+  const rng = mulberry32(5523);
+  const pal = [
+    new THREE.Color('#d62418'),
+    new THREE.Color('#ee4c1a'),
+    new THREE.Color('#f48b26'),
+    new THREE.Color('#a81316')
+  ];
+  for (let i = 0; i < DRIFT_LEAF_COUNT; i++) {
+    driftLeafData.push({
+      x0: (rng() - 0.5) * 18.0,
+      y0: 0.4 + rng() * 13.5,
+      z0: -11.5 + rng() * 19.0,
+      ang: rng() * Math.PI * 2,
+      rad: 2.2 + rng() * 7.5,
+      spd: 0.55 + rng() * 0.85,
+      spin: (rng() - 0.5) * 2.4,
+      phase: rng() * Math.PI * 2,
+      sc: 0.65 + rng() * 0.9
+    });
+    driftLeafInst.setColorAt(i, pal[Math.floor(rng() * pal.length)]);
+  }
+  if (driftLeafInst.instanceColor) driftLeafInst.instanceColor.needsUpdate = true;
+}
+scene.add(driftLeafInst);
+
+// ============================================================
+// MIST PUFFS & VOLUMETRIC DAWN GOD RAYS
+// ============================================================
+const mistGroup = new THREE.Group();
+scene.add(mistGroup);
+const mistSprites = [];
+{
+  const rng = mulberry32(3141);
+  for (let i = 0; i < 30; i++) {
+    const mat = new THREE.SpriteMaterial({
+      map: mistTex,
+      color: i < 16 ? '#9cb6d4' : '#c6a58e',
+      transparent: true,
+      opacity: i < 16 ? 0.16 : 0.08,
+      depthWrite: false
+    });
+    const sp = new THREE.Sprite(mat);
+    const isCascade = i < 14;
+    const bx = isCascade ? (rng() - 0.5) * 13.0 : (rng() - 0.5) * 22.0;
+    const by = isCascade ? 0.8 + rng() * 3.8 : 1.0 + rng() * 4.2;
+    const bz = isCascade ? -13.2 + rng() * 4.5 : -9.0 + rng() * 16.0;
+    sp.position.set(bx, by, bz);
+    const sc = isCascade ? 5.5 + rng() * 6.5 : 7.5 + rng() * 9.0;
+    sp.scale.set(sc * 1.45, sc * 0.68, 1);
+    mistGroup.add(sp);
+    mistSprites.push({ sp, bx, by, bz, sc, phase: rng() * Math.PI * 2, isCascade, baseOp: mat.opacity });
+  }
+}
+
+// Volumetric Crepuscular God Rays streaming diagonally from the hidden dawn sun!
+const rayGroup = new THREE.Group();
+scene.add(rayGroup);
+const rayUniforms = { uBurst: { value: 0 }, uTime: { value: 0 } };
+const rayMat = new THREE.ShaderMaterial({
+  transparent: true,
+  depthWrite: false,
+  blending: THREE.AdditiveBlending,
+  side: THREE.DoubleSide,
+  uniforms: rayUniforms,
+  vertexShader: /* glsl */`
+    varying vec2 vUv;
+    void main() { vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }
+  `,
+  fragmentShader: /* glsl */`
+    uniform float uBurst;
+    uniform float uTime;
+    varying vec2 vUv;
+    void main() {
+      float across = sin(vUv.x * 3.14159);
+      float along = smoothstep(0.0, 0.25, vUv.y) * smoothstep(1.0, 0.12, vUv.y);
+      float shimmer = 0.82 + 0.18 * sin(vUv.x * 16.0 + uTime * 0.45);
+      float alpha = pow(max(across, 0.0), 2.1) * along * shimmer * (0.055 + uBurst * 0.24);
+      vec3 col = mix(vec3(0.85, 0.72, 0.56), vec3(1.0, 0.82, 0.48), uBurst);
+      gl_FragColor = vec4(col * alpha, alpha);
+    }
+  `
+});
+
+const raySpecs = [
+  { x: 0.0, y: 8.8, z: -12.5, w: 6.5, h: 30, rx: -0.62, ry: 0.0, rz: 0.0 },
+  { x: -3.2, y: 9.2, z: -11.5, w: 4.8, h: 30, rx: -0.58, ry: 0.25, rz: 0.16 },
+  { x: 3.2, y: 9.2, z: -11.5, w: 4.8, h: 30, rx: -0.58, ry: -0.25, rz: -0.16 },
+  { x: -1.4, y: 10.6, z: -6.2, w: 5.4, h: 28, rx: -0.68, ry: 0.15, rz: 0.09 },
+  { x: 1.6, y: 10.6, z: -6.2, w: 5.4, h: 28, rx: -0.68, ry: -0.15, rz: -0.09 },
+  { x: 0.0, y: 9.5, z: -15.0, w: 10.5, h: 26, rx: -0.52, ry: 0.0, rz: 0.0 }
+];
+raySpecs.forEach((s) => {
+  const r = new THREE.Mesh(new THREE.PlaneGeometry(s.w, s.h), rayMat);
+  r.position.set(s.x, s.y, s.z);
+  r.rotation.set(s.rx, s.ry, s.rz);
+  rayGroup.add(r);
+});
+
+// ============================================================
+// CINEMATIC CAMERA CHOREOGRAPHY (7 CURATED SHOTS, SEAMLESS LOOP)
+// ============================================================
+const camPos = new THREE.Vector3();
+const camLook = new THREE.Vector3();
+const tmpA = new THREE.Vector3();
+const tmpB = new THREE.Vector3();
+const dummyObj = new THREE.Object3D();
+
+function updateCamera(t) {
+  let fov = 42;
+  if (t < 8.8) {
+    // Shot 1: Sweeping crane descent through overhanging maple mist; reveals egret taking flight
+    const k = easeInOutCubic(t / 8.8);
+    camPos.set(lerp(8.5, 2.8, k), lerp(11.2, 4.6, k), lerp(19.5, 12.2, k));
+    camLook.set(lerp(0.0, -0.4, k), lerp(6.2, 4.0, k), lerp(-9.5, -10.5, k));
+    fov = lerp(44, 41, k);
+  } else if (t < 17.5) {
+    // Shot 2: Serene low hero wide-medium gliding toward Master, lantern & roaring falls
+    const k = smootherstep(8.8, 17.5, t);
+    camPos.set(lerp(3.8, 2.4, k), lerp(1.75, 1.85, k), lerp(5.2, 2.8, k));
+    camLook.set(lerp(-0.2, 0.0, k), lerp(2.9, 2.55, k), lerp(-7.5, -6.8, k));
+    fov = lerp(41, 38, k);
+  } else if (t < 23.6) {
+    // Shot 3: Intimate tracking descent following the single glowing crimson leaf!
+    const k = smootherstep(17.5, 23.6, t);
+    camPos.set(lerp(3.9, 3.25, k), lerp(3.65, 1.18, k), lerp(0.95, 0.12, k));
+    const leafY = heroLeaf.position.y;
+    camLook.set(lerp(1.45, 1.55, k), lerp(leafY - 0.15, Math.max(leafY, 0.85), 0.72), lerp(-2.35, -2.15, k));
+    fov = lerp(35, 34, k);
+  } else if (t < 26.8) {
+    // Shot 4: Ultra-low water macro shot! Leaf kisses the glass pool -> crisp golden ripple & FREEZE!
+    const k = smootherstep(23.6, 26.8, t);
+    camPos.set(lerp(3.55, 3.32, k), lerp(0.54, 0.27, k), lerp(0.18, -0.32, k));
+    camLook.set(lerp(1.98, 1.75, k), lerp(0.24, 0.18, k), lerp(-1.82, -2.25, k));
+    fov = lerp(38, 36, k);
+  } else if (t < 32.8) {
+    // Shot 5: Exhilarating bullet-time orbit sweeping through suspended diamond droplets right around the Master!
+    const k = smootherstep(26.8, 32.8, t);
+    const ang = lerp(-1.25, 1.98, k);
+    const rad = lerp(5.4, 4.4, Math.sin(k * Math.PI));
+    camPos.set(
+      MASTER_POS.x + Math.sin(ang) * rad,
+      lerp(2.35, 2.15, Math.sin(k * Math.PI)) + k * 0.55,
+      MASTER_POS.z + Math.cos(ang) * rad
+    );
+    camLook.set(0.0, lerp(1.9, 2.15, k), -3.2);
+    fov = lerp(42, 39, Math.sin(k * Math.PI));
+  } else if (t < 42.5) {
+    // Shot 6: Monumental grand wide shot unveiling the parting waterfall, golden sun & hidden Torii!
+    const k = smootherstep(32.8, 42.5, t);
+    camPos.set(lerp(0.35, 0.0, k), lerp(2.65, 3.65, k), lerp(12.6, 9.6, k));
+    camLook.set(0.0, lerp(5.2, 6.2, k), -15.5);
+    fov = lerp(45, 48, Math.sin(k * Math.PI * 0.72));
+  } else {
+    // Shot 7: Graceful ascending crane pullback seamlessly matching Shot 1's opening frame at t = 50.0!
+    const k = easeInOutCubic((t - 42.5) / 7.5);
+    camPos.set(lerp(0.0, 8.5, k), lerp(3.65, 11.2, k), lerp(9.6, 19.5, k));
+    camLook.set(lerp(0.0, 0.0, k), lerp(6.2, 6.2, k), lerp(-15.5, -9.5, k));
+    fov = lerp(47, 44, k);
+  }
+
+  // Subtle organic breathing camera drift (zero discontinuity at t=0/50 thanks to integer loop frequencies!)
+  const breathe = Math.PI * 2 / LOOP;
+  camPos.x += Math.sin(t * breathe * 5.0) * 0.045;
+  camPos.y += Math.cos(t * breathe * 7.0) * 0.032;
+
+  camera.position.copy(camPos);
+  camera.lookAt(camLook);
+  if (Math.abs(camera.fov - fov) > 0.01) {
+    camera.fov = fov;
+    camera.updateProjectionMatrix();
+  }
+}
+
+// ============================================================
+// CHARACTER, LEAF, HERON & PARTICLE ANIMATION
+// ============================================================
+function updateMaster(st) {
+  const { t, freezeAmt, standAmt, masterAwake, dawnBurst } = st;
+
+  // Breathing rise & majestic stance transition
+  const breath = Math.sin(t * 1.4) * 0.012 * (1.0 - standAmt * 0.6);
+  upperBody.position.y = lerp(0.34, 0.94, standAmt) + breath;
+  lowerHakama.scale.set(lerp(1.06, 0.92, standAmt), lerp(0.56, 1.05, standAmt), lerp(1.04, 0.94, standAmt));
+  foldedLegs.scale.set(1.22 * (1.0 - standAmt * 0.65), 0.42 * (1.0 - standAmt * 0.85), 0.96 * (1.0 - standAmt * 0.65));
+  foldedLegs.position.y = lerp(0.18, 0.04, standAmt);
+
+  // Serene posture gestures:
+  // 0..27: Meditation Mudra
+  // 27..33: Awakening stillness mudra (right hand rises gracefully)
+  // 33..42.5: Sweeping majestic parting-of-the-waterfall arc!
+  // 42.5..50: Calm Gasshō palms together & gentle bow
+  const awakeSeal = smoothstep(26.8, 29.8, t) * (1.0 - smoothstep(32.5, 34.4, t));
+  const partSweep = smootherstep(33.0, 36.2, t) * (1.0 - smootherstep(41.6, 44.2, t));
+  const gassho = smoothstep(42.4, 44.6, t) * (1.0 - smoothstep(47.2, 49.4, t));
+
+  // Head dignified tilt / slight bow
+  headPivot.rotation.x = 0.06 - partSweep * 0.14 + gassho * 0.18;
+
+  // Base Meditation Arm Angles
+  let shLx = -0.34, shLz = -0.18, elLx = -0.92, elLz = 0.48;
+  let shRx = -0.34, shRz = 0.18, elRx = -0.92, elRz = -0.48;
+
+  // Awakening Seal (right hand rises smoothly toward the frozen waterfall!)
+  shRx = lerp(shRx, -1.25, awakeSeal);
+  shRz = lerp(shRz, 0.14, awakeSeal);
+  elRx = lerp(elRx, -0.55, awakeSeal);
+  elRz = lerp(elRz, -0.15, awakeSeal);
+
+  // Parting the Waterfall (both arms sweep dramatically wide & upward!)
+  shLx = lerp(shLx, -1.68, partSweep);
+  shLz = lerp(shLz, -1.18, partSweep);
+  elLx = lerp(elLx, -0.22, partSweep);
+  elLz = lerp(elLz, -0.15, partSweep);
+
+  shRx = lerp(shRx, -1.68, partSweep);
+  shRz = lerp(shRz, 1.18, partSweep);
+  elRx = lerp(elRx, -0.22, partSweep);
+  elRz = lerp(elRz, 0.15, partSweep);
+
+  // Gasshō Release (palms gracefully joined before the heart)
+  shLx = lerp(shLx, -0.92, gassho);
+  shLz = lerp(shLz, 0.18, gassho);
+  elLx = lerp(elLx, -1.28, gassho);
+  elLz = lerp(elLz, 0.58, gassho);
+
+  shRx = lerp(shRx, -0.92, gassho);
+  shRz = lerp(shRz, -0.18, gassho);
+  elRx = lerp(elRx, -1.28, gassho);
+  elRz = lerp(elRz, -0.58, gassho);
+
+  armL.sh.rotation.set(shLx, 0, shLz);
+  armL.elbow.rotation.set(elLx, 0, elLz);
+  armR.sh.rotation.set(shRx, 0, shRz);
+  armR.elbow.rotation.set(elRx, 0, elRz);
+
+  animateRibbon(ribbonL, t, freezeAmt, dawnBurst, 0.0);
+  animateRibbon(ribbonR, t, freezeAmt, dawnBurst, 1.4);
+
+  auraRingMat.uniforms.uTime.value = t;
+  auraRingMat.uniforms.uIntensity.value = masterAwake * 0.48 + dawnBurst * 0.85;
+  kiLight.intensity = masterAwake * 1.8 + dawnBurst * 5.2;
+}
+
+function updateHeroLeaf(st) {
+  const { t, rippleAge, partAmt } = st;
+  if (t < 17.5) {
+    // Perched softly on the overhanging hero maple twig until it detaches!
+    heroLeaf.position.set(2.42, 4.92, -1.26);
+    heroLeaf.rotation.set(0.4 + Math.sin(t * 1.7) * 0.08, 0.8, 0.15 + Math.cos(t * 1.3) * 0.06);
+    heroLeaf.visible = true;
+    heroLeafGlow.intensity = 0.0;
+  } else if (t < LEAF_IMPACT_T) {
+    // Fluttering aerodynamic spiral descent toward LEAF_IMPACT_POS!
+    const k = (t - 17.5) / (LEAF_IMPACT_T - 17.5);
+    const easeK = k < 0.72 ? k / 0.72 * 0.84 : 0.84 + smoothstep(0.72, 1.0, k) * 0.16;
+    const swayX = Math.sin(k * Math.PI * 3.5) * 0.42 * (1.0 - k * 0.75);
+    const swayZ = Math.cos(k * Math.PI * 2.5) * 0.28 * (1.0 - k * 0.75);
+    heroLeaf.position.set(
+      lerp(2.42, LEAF_IMPACT_POS.x, easeK) + swayX,
+      lerp(4.92, LEAF_IMPACT_POS.y, easeK),
+      lerp(-1.26, LEAF_IMPACT_POS.z, easeK) + swayZ
+    );
+    heroLeaf.rotation.set(
+      Math.sin(k * Math.PI * 4.2) * 0.55 * (1.0 - k * 0.8),
+      0.8 + k * Math.PI * 2.2,
+      Math.cos(k * Math.PI * 3.8) * 0.48 * (1.0 - k * 0.8)
+    );
+    heroLeafGlow.position.copy(heroLeaf.position);
+    heroLeafGlow.intensity = 0.85 + Math.sin(k * Math.PI) * 0.65;
+  } else {
+    // Floating calmly on the water surface, rocking subtly on the golden ripple ring!
+    const drift = smoothstep(0.0, 20.0, rippleAge);
+    const bob = rippleAge < 2.2 ? Math.sin(rippleAge * 12.0) * Math.exp(-rippleAge * 1.4) * 0.025 : 0.0;
+    // Gently rises briefly during climax parting vortex, then settles
+    const lift = partAmt * 0.04;
+    heroLeaf.position.set(
+      LEAF_IMPACT_POS.x - drift * 0.24,
+      LEAF_IMPACT_POS.y + bob + lift,
+      LEAF_IMPACT_POS.z - drift * 0.14
+    );
+    heroLeaf.rotation.set(
+      -Math.PI * 0.5 + 0.04 + Math.sin(t * 1.1) * 0.03,
+      0.0,
+      3.0 + drift * 0.55
+    );
+    heroLeafGlow.position.set(heroLeaf.position.x, heroLeaf.position.y + 0.18, heroLeaf.position.z);
+    heroLeafGlow.intensity = Math.max(0.0, 1.8 * Math.exp(-rippleAge * 0.45) + partAmt * 0.9);
+  }
+}
+
+function updateHeron(st) {
+  const { t, freezeAmt } = st;
+  if (t < 4.2) {
+    // Serene sentinel standing on foreground mossy boulder in Shot 1
+    heronGroup.visible = true;
+    heronGroup.position.set(-3.4, 1.24, 4.8);
+    heronGroup.rotation.set(0, 2.25 + Math.sin(t * 0.65) * 0.08, 0);
+    hNeckPivot.rotation.x = -0.18 + Math.sin(t * 1.1) * 0.05;
+    hLegs.visible = true;
+    hLegs.rotation.x = 0;
+    hWingL.root.rotation.z = -1.32;
+    hWingR.root.rotation.z = 1.32;
+    hWingL.tipPivot.rotation.z = -0.18;
+    hWingR.tipPivot.rotation.z = 0.18;
+  } else if (t < 13.0) {
+    // Graceful takeoff gliding right across the misty waterfall!
+    const k = (t - 4.2) / 8.8;
+    heronGroup.visible = true;
+    tmpA.set(-3.4, 1.24, 4.8);
+    tmpB.set(11.5, 10.6, -13.5);
+    heronGroup.position.lerpVectors(tmpA, tmpB, easeOutCubic(k));
+    heronGroup.position.y += Math.sin(k * Math.PI) * 2.2;
+    heronGroup.lookAt(tmpB.x, tmpB.y + 0.5, tmpB.z);
+    hLegs.visible = true;
+    hLegs.rotation.x = -smoothstep(0.0, 0.18, k) * 1.48;
+    hNeckPivot.rotation.x = smoothstep(0.0, 0.25, k) * 0.35;
+    const flap = Math.sin((t - 4.2) * 5.2) * (k < 0.7 ? 0.58 : 0.28);
+    hWingL.root.rotation.z = flap;
+    hWingR.root.rotation.z = -flap;
+    hWingL.tipPivot.rotation.z = flap * 0.65;
+    hWingR.tipPivot.rotation.z = -flap * 0.65;
+  } else if (t >= 34.0 && t < 43.8) {
+    // Majestic return flight high across the blazing golden parted waterfall!
+    const k = (t - 34.0) / 9.8;
+    heronGroup.visible = true;
+    const x = lerp(12.5, -13.0, k);
+    const y = 8.4 + Math.sin(k * Math.PI) * 3.4;
+    const z = -10.5 - Math.sin(k * Math.PI) * 3.2;
+    heronGroup.position.set(x, y, z);
+    heronGroup.lookAt(x - 2.0, y + Math.cos(k * Math.PI) * 0.25, z);
+    hLegs.rotation.x = -1.5;
+    hNeckPivot.rotation.x = 0.35;
+    const flap = Math.sin(t * 3.8 * lerp(1.0, 0.2, freezeAmt)) * 0.34;
+    hWingL.root.rotation.z = flap;
+    hWingR.root.rotation.z = -flap;
+    hWingL.tipPivot.rotation.z = flap * 0.55;
+    hWingR.tipPivot.rotation.z = -flap * 0.55;
+  } else {
+    heronGroup.visible = false;
+  }
+}
+
+function updateDynamicParticles(st) {
+  const { t, flowOffset, freezeAmt, ascendAmt, partAmt, dawnBurst } = st;
+
+  // Glossy close-up hero water spheres
+  heroDropMat.emissiveIntensity = 0.08 + freezeAmt * 0.42 + dawnBurst * 0.55;
+  for (let i = 0; i < HERO_DROP_COUNT; i++) {
+    const d = heroDropData[i];
+    const swirl = ascendAmt * (t * 0.95 + d.y0 * 0.32);
+    const rad = lerp(d.rad, d.rad * 0.85 + 1.2, ascendAmt);
+    const x = Math.cos(d.ang + swirl) * rad;
+    const z = -3.2 + Math.sin(d.ang + swirl) * rad * 1.1;
+    let y = ((d.y0 - flowOffset * d.spd * 2.1) % 7.2 + 7.2) % 7.2 + 0.3;
+    y = lerp(y, ((d.y0 + t * d.spd * 2.6) % 12.0) + 0.6, ascendAmt);
+    y += Math.sin(t * 1.2 + d.ang) * 0.05 * freezeAmt;
+    dummyObj.position.set(x, y, z);
+    dummyObj.scale.setScalar(d.sc * (1.0 + freezeAmt * 0.22));
+    dummyObj.rotation.set(0, 0, 0);
+    dummyObj.updateMatrix();
+    heroDropInst.setMatrixAt(i, dummyObj.matrix);
+  }
+  heroDropInst.instanceMatrix.needsUpdate = true;
+
+  // Drifting / frozen / vortex-ascending crimson autumn leaves!
+  for (let i = 0; i < DRIFT_LEAF_COUNT; i++) {
+    const L = driftLeafData[i];
+    const fY = ((L.y0 - flowOffset * L.spd * 1.1) % 13.5 + 13.5) % 13.5 + 0.35;
+    const driftX = L.x0 + Math.sin(flowOffset * 0.55 + L.phase) * 0.95;
+    const driftZ = L.z0 + Math.cos(flowOffset * 0.42 + L.phase) * 0.65;
+
+    // Swirling vortex ribbon during waterfall parting climax!
+    const vAng = L.ang + t * (0.85 + L.spd * 0.35) + fY * 0.22;
+    const vRad = L.rad * 0.88 + Math.sin(t * 1.4 + L.phase) * 0.45;
+    const vx = Math.cos(vAng) * vRad;
+    const vy = ((L.y0 + t * L.spd * 2.2) % 16.5) + 0.55;
+    const vz = -5.2 + Math.sin(vAng) * vRad * 1.12;
+
+    dummyObj.position.set(
+      lerp(driftX, vx, ascendAmt),
+      lerp(fY, vy, ascendAmt),
+      lerp(driftZ, vz, ascendAmt)
+    );
+    const spinT = lerp(flowOffset, t * 1.6, ascendAmt);
+    dummyObj.rotation.set(
+      Math.sin(spinT * 1.5 + L.phase) * 0.85,
+      spinT * L.spin + L.phase,
+      Math.cos(spinT * 1.2 + L.phase) * 0.72
+    );
+    dummyObj.scale.setScalar(L.sc * (1.0 + partAmt * 0.25));
+    dummyObj.updateMatrix();
+    driftLeafInst.setMatrixAt(i, dummyObj.matrix);
+  }
+  driftLeafInst.instanceMatrix.needsUpdate = true;
+}
+
+// ============================================================
+// RESIZE HANDLER
+// ============================================================
+function onResize() {
+  const w = window.innerWidth;
+  const h = window.innerHeight;
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  camera.aspect = w / h;
+  camera.updateProjectionMatrix();
+  renderer.setPixelRatio(dpr);
+  renderer.setSize(w, h);
+  composer.setSize(w, h);
+  bloomPass.setSize(w, h);
+  dropUniforms.uPixelRatio.value = dpr;
+}
+window.addEventListener('resize', onResize);
+
+// ============================================================
+// DETERMINISTIC RENDER LOOP
+// ============================================================
+let startTime = null;
+const fogBlue = new THREE.Color('#142236');
+const fogDawn = new THREE.Color('#42383b');
+
+function renderFrame(now) {
+  requestAnimationFrame(renderFrame);
+  if (startTime === null) startTime = now;
+  const elapsed = (now - startTime) * 0.001;
+  const t = ((elapsed % LOOP) + LOOP) % LOOP;
+  const st = getTimeState(t);
+
+  // Sky, Atmosphere & Dynamic Lighting
+  skyUniforms.uTime.value = t;
+  skyUniforms.uDawnBurst.value = st.dawnBurst;
+  fog.color.copy(fogBlue).lerp(fogDawn, st.dawnBurst * 0.72);
+  fog.density = lerp(0.0178, 0.0132, st.dawnBurst);
+  renderer.toneMappingExposure = lerp(1.04, 1.18, st.dawnBurst);
+  bloomPass.strength = lerp(0.36, 0.56, st.dawnBurst);
+
+  sunLight.intensity = lerp(2.45, 4.4, st.dawnBurst);
+  sunLight.color.set('#ffbe7d').lerp(new THREE.Color('#ffdca3'), st.dawnBurst * 0.5);
+  sanctuaryLight.intensity = st.dawnBurst * 16.0;
+  sanctuarySunMat.uniforms.uBurst.value = st.dawnBurst;
+  sanctuarySun.lookAt(camera.position);
+
+  const flicker = 0.90 + 0.06 * Math.sin(t * 11.0) + 0.04 * Math.sin(t * 19.3);
+  lanternLight.intensity = 3.2 * flicker;
+  lanternCoreMat.emissiveIntensity = 2.9 * flicker;
+  waterUniforms.uLanternFlicker.value = flicker;
+
+  // Dual Parting Waterfall Curtains!
+  const splitShift = st.partAmt * 5.65;
+  wfLeftGroup.position.x = -splitShift;
+  wfRightGroup.position.x = splitShift;
+  wfUniforms.uTime.value = t;
+  wfUniforms.uFlowOffset.value = st.flowOffset;
+  wfUniforms.uPart.value = st.partAmt;
+  wfUniforms.uDawnBurst.value = st.dawnBurst;
+  wfUniforms.uFreeze.value = st.freezeAmt;
+
+  // Plunge Pool Water Shader
+  waterUniforms.uTime.value = t;
+  waterUniforms.uFlowOffset.value = st.flowOffset;
+  waterUniforms.uDawnBurst.value = st.dawnBurst;
+  waterUniforms.uFreeze.value = st.freezeAmt;
+  waterUniforms.uPart.value = st.partAmt;
+  waterUniforms.uKiRing.value = st.kiRingAmt;
+  waterUniforms.uRippleAge.value = st.rippleAge;
+
+  // Incense smoke
+  smokeUniforms.uTime.value = t;
+  smokeUniforms.uFreeze.value = st.freezeAmt;
+
+  // Droplets & Leaves
+  dropUniforms.uTime.value = t;
+  dropUniforms.uFlowOffset.value = st.flowOffset;
+  dropUniforms.uFreeze.value = st.freezeAmt;
+  dropUniforms.uPart.value = st.partAmt;
+  dropUniforms.uAscend.value = st.ascendAmt;
+  dropUniforms.uDawnBurst.value = st.dawnBurst;
+
+  // Mist & God rays
+  rayUniforms.uBurst.value = st.dawnBurst;
+  rayUniforms.uTime.value = t;
+  for (const m of mistSprites) {
+    const sway = Math.sin(st.flowOffset * 0.35 + m.phase) * 0.85;
+    m.sp.position.x = m.bx + sway + (m.isCascade ? Math.sign(m.bx) * st.partAmt * 2.8 : 0);
+    m.sp.position.y = m.by + Math.cos(st.flowOffset * 0.25 + m.phase) * 0.35 + st.ascendAmt * 1.4;
+    m.sp.material.opacity = m.baseOp * (1.0 + st.dawnBurst * 0.45);
+  }
+
+  // Characters, Hero Leaf & Dynamic Instances
+  updateMaster(st);
+  updateHeroLeaf(st);
+  updateHeron(st);
+  updateDynamicParticles(st);
+
+  // Camera Choreography
+  updateCamera(t);
+
+  composer.render();
+}
+
+requestAnimationFrame(renderFrame);
+</script>
+</body>
+</html>
