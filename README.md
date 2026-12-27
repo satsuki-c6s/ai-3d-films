@@ -4,6 +4,8 @@
 
 ブラウザで見る: https://satsuki-c6s.github.io/ai-3d-films/
 
+動画 (全 28 作品を 1 本で): https://youtu.be/UEv1tSTYU3o
+
 動画 (春の SL): https://youtu.be/PfBgucIiw5U
 
 動画 (空中都市): https://youtu.be/eN4oFX3t72I
