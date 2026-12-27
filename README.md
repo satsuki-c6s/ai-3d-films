@@ -1,6 +1,6 @@
-# AI が three.js で作った 50 秒の映像 (春の SL・空中都市・滝の達人)
+# AI が three.js で作った 50 秒の映像 (春の SL・空中都市・滝の達人・深海)
 
-同じ短い文を、お題ごとに 4〜7 つの AI に 1 回ずつ渡して、three.js の映像を HTML ファイル 1 枚で作らせた結果です。17 作品あります。動画を作る AI ではなく、AI が書いたコードをブラウザで開いた画面です。
+同じ短い文を、お題ごとに 4〜7 つの AI に 1 回ずつ渡して、three.js の映像を HTML ファイル 1 枚で作らせた結果です。24 作品あります。動画を作る AI ではなく、AI が書いたコードをブラウザで開いた画面です。
 
 ブラウザで見る: https://satsuki-c6s.github.io/ai-3d-films/
 
@@ -9,6 +9,8 @@
 動画 (空中都市): https://youtu.be/eN4oFX3t72I
 
 動画 (滝の達人): https://youtu.be/jcpqxAU1_S4
+
+動画 (深海): https://youtu.be/G5VHKREqwHc
 
 作った日: 2026 年 12 月 27 日
 
@@ -19,9 +21,12 @@
 | 春の SL | [見る](https://satsuki-c6s.github.io/ai-3d-films/sl-opus56.html) | [見る](https://satsuki-c6s.github.io/ai-3d-films/sl-fable52.html) | [見る](https://satsuki-c6s.github.io/ai-3d-films/sl-astra63.html) | [見る](https://satsuki-c6s.github.io/ai-3d-films/sl-sol62.html) | - | - | - | [prompt-sl.txt](prompt-sl.txt) |
 | 空中都市 | [見る](https://satsuki-c6s.github.io/ai-3d-films/sky-opus56.html) | [見る](https://satsuki-c6s.github.io/ai-3d-films/sky-fable52.html) | [見る](https://satsuki-c6s.github.io/ai-3d-films/sky-astra63.html) | [見る](https://satsuki-c6s.github.io/ai-3d-films/sky-sol62.html) | 置いていません | [見る](https://satsuki-c6s.github.io/ai-3d-films/sky-hydrogen4.html) | - | [prompt-sky.txt](prompt-sky.txt) |
 | 滝の達人 | [見る](https://satsuki-c6s.github.io/ai-3d-films/taki-opus56.html) | [見る](https://satsuki-c6s.github.io/ai-3d-films/taki-fable52.html) | [見る](https://satsuki-c6s.github.io/ai-3d-films/taki-astra63.html) | [見る](https://satsuki-c6s.github.io/ai-3d-films/taki-sol62.html) | [見る](https://satsuki-c6s.github.io/ai-3d-films/taki-helium.html) | [見る](https://satsuki-c6s.github.io/ai-3d-films/taki-hydrogen4.html) | [見る](https://satsuki-c6s.github.io/ai-3d-films/taki-sonnet56.html) | [prompt-taki.txt](prompt-taki.txt) |
+| 深海 | [見る](https://satsuki-c6s.github.io/ai-3d-films/umi-opus56.html) | [見る](https://satsuki-c6s.github.io/ai-3d-films/umi-fable52.html) | [見る](https://satsuki-c6s.github.io/ai-3d-films/umi-astra63.html) | [見る](https://satsuki-c6s.github.io/ai-3d-films/umi-sol62.html) | [見る](https://satsuki-c6s.github.io/ai-3d-films/umi-helium.html) | [見る](https://satsuki-c6s.github.io/ai-3d-films/umi-hydrogen4.html) | [見る](https://satsuki-c6s.github.io/ai-3d-films/umi-sonnet56.html) | [prompt-umi.txt](prompt-umi.txt) |
 
 - 開くと自動で始まり、50 秒でくり返します。音はありません
 - 空中都市の Gemini Helium: 黒い四角が激しく点滅するので、開くページは置いていません
+- 深海の Claude Fable 5.2: 27 秒ごろに、ライトが速く点滅します。光の点滅が苦手な方は開かないでください
+- 深海の Claude Sonnet 5.6: 3 秒ごろに、ライトが速く点滅します。光の点滅が苦手な方は開かないでください
 - HTML は、AI が最後に返した `index.html` のままです。書き換えていません (ファイルの名前だけ変えました)
 - 滝の達人の Gemini Helium: 返事の始めの囲みの記号が抜けていたので、HTML の始まりから終わりまでを取り出しました
 - 滝の達人の Gemini 4 Hydrogen: 完成した HTML の後に、同じ物をもう一度書き始め、返事の長さの上限で切れていました。1 つ目の完成した HTML を置いています
@@ -48,6 +53,13 @@
 | 滝の達人 | Gemini Helium | 5 分 46 秒 | 2,596 | 0 |
 | 滝の達人 | Gemini 4 Hydrogen | 4 分 56 秒 | 2,355 | 0 |
 | 滝の達人 | Claude Sonnet 5.6 | 16 分 23 秒 | 2,032 | 0 |
+| 深海 | Claude Opus 5.6 | 15 分 30 秒 | 1,665 | 0 |
+| 深海 | Claude Fable 5.2 | 38 分 29 秒 | 693 | 0 |
+| 深海 | GPT-6.3 Astra | 11 分 14 秒 | 2,047 | 0 |
+| 深海 | GPT-6.2 Sol | 6 分 28 秒 | 1,145 | 0 |
+| 深海 | Gemini Helium | 5 分 29 秒 | 2,512 | 0 |
+| 深海 | Gemini 4 Hydrogen | 4 分 30 秒 | 2,189 | 0 |
+| 深海 | Claude Sonnet 5.6 | 13 分 30 秒 | 1,926 | 0 |
 
 ## 作らせ方
 
